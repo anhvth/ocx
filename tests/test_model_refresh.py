@@ -1,5 +1,6 @@
 import asyncio
 import json
+import subprocess
 import urllib.error
 
 import pytest
@@ -22,8 +23,12 @@ def test_live_gpt_catalog_replaces_stale_cache(tmp_path, monkeypatch, capsys, fa
     live = [{"slug": "gpt-6.3-astra", "context_window": 272_000},
             {"slug": "gpt-hidden", "visibility": "hide"}, {"slug": "alibaba/qwen"}]
 
+    def codex_version(cmd, **kwargs):
+        assert cmd == ["codex", "--version"]
+        return subprocess.CompletedProcess(cmd, 0, stdout="codex-cli 0.180.1\n")
+
     def fetch(method, url, headers):
-        assert method == "GET" and url == discovery.CHATGPT_BASE + "/models?client_version=0.177.3"
+        assert method == "GET" and url == discovery.CHATGPT_BASE + "/models?client_version=0.180.1"
         assert headers["authorization"] == "Bearer test"
         if failure == "offline":
             raise urllib.error.URLError("offline")
@@ -31,6 +36,7 @@ def test_live_gpt_catalog_replaces_stale_cache(tmp_path, monkeypatch, capsys, fa
             return 200, {"models": None}
         return (failure, {}) if failure else (200, {"models": live})
 
+    monkeypatch.setattr(discovery.subprocess, "run", codex_version)
     monkeypatch.setattr(discovery, "http_json", fetch)
     auth = discovery.OpenAIAuth(mode="chatgpt", access_token="test")
     assert [m["slug"] for m in discovery._openai_models(cfg, auth)] == [
@@ -40,6 +46,14 @@ def test_live_gpt_catalog_replaces_stale_cache(tmp_path, monkeypatch, capsys, fa
     if not failure:
         assert discovery._openai_models(cfg, auth, report_exclusions=True) == []
         assert "GPT excluded by openai.include: gpt-6.3-astra" in capsys.readouterr().out
+
+
+def test_codex_client_version_without_cli(monkeypatch):
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("codex")
+
+    monkeypatch.setattr(discovery.subprocess, "run", missing)
+    assert discovery._codex_client_version() == "0.177.3"
 
 
 def test_exclude_regex_filters_discovered_models_before_probing(tmp_path, monkeypatch):

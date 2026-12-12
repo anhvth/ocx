@@ -37,9 +37,13 @@ ocx start
 ocx status
 ```
 
-Start OCX on the remote host for a Codex session over SSH. After starting,
-reopen your client if its model picker still shows an older list. The client
-controls its own default model.
+Start OCX on the remote host for a Codex session over SSH. OCX refreshes the
+ChatGPT catalog using the version of `codex` on the router's PATH. Keep Codex
+current to discover new releases that your account can access and your filters
+allow. Reopen Codex if its picker still shows an older list.
+
+Select a model in the Codex picker to set your default. Without an explicit
+`model` in Codex's `config.toml`, Codex selects by catalog priority.
 
 Open the [local dashboard](http://127.0.0.1:11111/) on the router host to see
 models and recent token usage. If a model is missing, check the provider

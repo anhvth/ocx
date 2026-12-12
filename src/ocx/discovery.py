@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -116,6 +118,17 @@ def read_openai_auth(codex_home: Path) -> OpenAIAuth:
     return OpenAIAuth(mode="none")
 
 
+def _codex_client_version() -> str:
+    try:
+        result = subprocess.run(["codex", "--version"], capture_output=True, text=True, timeout=3, check=True)
+        if match := re.match(r"codex(?:-cli)?\s+(\d+\.\d+\.\d+)\b", result.stdout.strip()):
+            return match[1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # shortcut: pinned version on hosts without a working CLI, update if discovery loses models there.
+    return "0.177.3"
+
+
 def _openai_models(cfg: Config, auth: OpenAIAuth, *, report_exclusions: bool = False) -> list[dict[str, Any]]:
     cache = cfg.codex_home / "models_cache.json"
     models: list[dict[str, Any]] = []
@@ -125,7 +138,7 @@ def _openai_models(cfg: Config, auth: OpenAIAuth, *, report_exclusions: bool = F
         pass
     if auth.mode == "chatgpt":
         try:
-            status, data = http_json("GET", f"{CHATGPT_BASE}/models?client_version=0.177.3", headers={
+            status, data = http_json("GET", f"{CHATGPT_BASE}/models?client_version={_codex_client_version()}", headers={
                 "authorization": f"Bearer {auth.access_token}", "chatgpt-account-id": auth.account_id or ""})
             if status == 200 and isinstance(data, dict) and isinstance(data.get("models"), list):
                 models = data["models"]
