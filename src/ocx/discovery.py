@@ -125,7 +125,7 @@ def _openai_models(cfg: Config, auth: OpenAIAuth, *, report_exclusions: bool = F
         pass
     if auth.mode == "chatgpt":
         try:
-            status, data = http_json("GET", f"{CHATGPT_BASE}/models?client_version=0.169.0", headers={
+            status, data = http_json("GET", f"{CHATGPT_BASE}/models?client_version=0.177.3", headers={
                 "authorization": f"Bearer {auth.access_token}", "chatgpt-account-id": auth.account_id or ""})
             if status == 200 and isinstance(data, dict) and isinstance(data.get("models"), list):
                 models = data["models"]

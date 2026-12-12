@@ -19,11 +19,11 @@ def test_live_gpt_catalog_replaces_stale_cache(tmp_path, monkeypatch, capsys, fa
     cached = {"models": [{"slug": "gpt-old"}]}
     cache = tmp_path / "models_cache.json"
     cache.write_text(json.dumps(cached))
-    live = [{"slug": "gpt-6.2-sol", "context_window": 1_000_000},
+    live = [{"slug": "gpt-6.3-astra", "context_window": 272_000},
             {"slug": "gpt-hidden", "visibility": "hide"}, {"slug": "alibaba/qwen"}]
 
     def fetch(method, url, headers):
-        assert method == "GET" and url.startswith(discovery.CHATGPT_BASE + "/models?")
+        assert method == "GET" and url == discovery.CHATGPT_BASE + "/models?client_version=0.177.3"
         assert headers["authorization"] == "Bearer test"
         if failure == "offline":
             raise urllib.error.URLError("offline")
@@ -34,12 +34,12 @@ def test_live_gpt_catalog_replaces_stale_cache(tmp_path, monkeypatch, capsys, fa
     monkeypatch.setattr(discovery, "http_json", fetch)
     auth = discovery.OpenAIAuth(mode="chatgpt", access_token="test")
     assert [m["slug"] for m in discovery._openai_models(cfg, auth)] == [
-        "gpt-old" if failure else "gpt-6.2-sol"]
+        "gpt-old" if failure else "gpt-6.3-astra"]
     assert json.loads(cache.read_text()) == cached  # Never overwrite Codex's own cache.
     cfg.openai_include = ["gpt-old"]
     if not failure:
         assert discovery._openai_models(cfg, auth, report_exclusions=True) == []
-        assert "GPT excluded by openai.include: gpt-6.2-sol" in capsys.readouterr().out
+        assert "GPT excluded by openai.include: gpt-6.3-astra" in capsys.readouterr().out
 
 
 def test_exclude_regex_filters_discovered_models_before_probing(tmp_path, monkeypatch):
