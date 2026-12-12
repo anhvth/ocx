@@ -57,9 +57,28 @@ def test_start_restarts_stale_running_codex_daemon(tmp_path, monkeypatch, capsys
         assert cli.cmd_start(cfg, argparse.Namespace()) == 0
 
     out = capsys.readouterr().out
-    assert ("predates the model catalog" in out) is restart
+    assert ("Restarted the Codex app-server" in out) is restart
     assert commands == (["version"] if stale else []) + (["restart"] if restart else [])
     assert catalog.stat().st_mtime_ns == catalog_mtime
+
+
+def test_off_restarts_codex_after_restoring_config(tmp_path, monkeypatch):
+    cfg = SimpleNamespace(codex_home=tmp_path, provider_id="ocx")
+    settings = tmp_path / "config.toml"
+    settings.write_text('model = "gpt-test"\nmodel_provider = "ocx"\n')
+    monkeypatch.setattr(cli, "_stop_router", lambda cfg: None)
+    monkeypatch.setattr(claude_setup, "restore_claude_config", lambda cfg: None)
+    monkeypatch.setattr(pi_setup, "restore_pi_config", lambda cfg: None)
+    checked = []
+
+    def restart(cfg, changed_file):
+        assert changed_file == settings
+        assert settings.read_text() == 'model = "gpt-test"\n'
+        checked.append(changed_file)
+
+    monkeypatch.setattr(cli, "_restart_stale_codex", restart)
+    assert cli.cmd_off(cfg, argparse.Namespace()) == 0
+    assert checked == [settings]
 
 
 @pytest.mark.parametrize(("stderr", "stdout", "unmanaged"), [

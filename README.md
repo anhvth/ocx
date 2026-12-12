@@ -49,8 +49,10 @@ Open the [local dashboard](http://127.0.0.1:11111/) on the router host to see
 models and recent token usage. If a model is missing, check the provider
 messages from `ocx start` and the router log in `~/.local/state/ocx/`.
 
-Run `ocx off` to stop the router and restore client settings. Existing installs
-can reuse the legacy config and state directories.
+Run `ocx off` to stop the router and restore client settings. OCX restarts a
+managed Codex app-server that predates the restored config. For an unmanaged
+app-server, reconnect the client to reload its settings. Existing installs can
+reuse the legacy config and state directories.
 
 ## Reference
 

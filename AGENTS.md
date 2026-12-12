@@ -115,6 +115,8 @@ login instead. Keep accepting `x-opencodex-token` and preserve provider IDs used
 - Custom catalog entries need `model_messages` (or `base_instructions`), or Codex refuses the catalog.
 - Codex uses `priority` for both the TUI `/model` picker (which shows ~8 rows) and automatic model
   selection. Keep the leading GPT model first and custom models immediately below it.
+- `ocx off` restores Codex settings before restarting a managed app-server whose socket predates
+  the restored config.
 - OpenAI discovery uses the version of `codex` on the router's PATH, with a fixed fallback for
   hosts without a working CLI. The upstream catalog can depend on that version.
 - Models below 32k context, or from an unreachable provider, are not listed (warning, not error).

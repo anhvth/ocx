@@ -143,11 +143,11 @@ def _spawn_router(cfg: Config) -> int:
     raise RuntimeError("router failed to start:\n" + "\n".join(tail))
 
 
-def _restart_stale_codex(cfg: Config, catalog: Path) -> None:
+def _restart_stale_codex(cfg: Config, changed_file: Path) -> None:
     sock = cfg.codex_home / "app-server-control" / "app-server-control.sock"
     try:
         socket_stat = sock.stat()
-        if not stat.S_ISSOCK(socket_stat.st_mode) or catalog.stat().st_mtime_ns <= socket_stat.st_mtime_ns:
+        if not stat.S_ISSOCK(socket_stat.st_mode) or changed_file.stat().st_mtime_ns <= socket_stat.st_mtime_ns:
             return
     except OSError:
         return
@@ -170,10 +170,10 @@ def _restart_stale_codex(cfg: Config, catalog: Path) -> None:
         return
 
     try:
-        # Capture the daemon's JSON status blobs so they do not clutter `ocx start`.
+        # Capture the daemon's JSON status blobs so they do not clutter the command output.
         result = subprocess.run([*cmd, "restart"], env=env, timeout=60, capture_output=True, text=True)
         if result.returncode == 0:
-            ui.ok("Codex's running app-server predates the model catalog; restarted it (open CLI sessions reconnect)")
+            ui.ok("Restarted the Codex app-server to reload settings (open CLI sessions reconnect)")
             return
         # `daemon version` can report an installed package for an unmanaged running server.
         not_managed = "app server is running but is not managed by codex app-server daemon"
@@ -185,7 +185,7 @@ def _restart_stale_codex(cfg: Config, catalog: Path) -> None:
             ui.err(detail)
     except (OSError, subprocess.TimeoutExpired) as e:
         ui.warn(str(e))
-    ui.warn(f"Codex app-server predates the model catalog and could not be restarted. {manual}")
+    ui.warn(f"The Codex app-server could not be restarted. {manual}")
 
 
 def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
@@ -247,6 +247,7 @@ def cmd_off(cfg: Config, args: argparse.Namespace) -> int:
     restore_claude_config(cfg)
     from .pi_setup import restore_pi_config
     restore_pi_config(cfg)
+    _restart_stale_codex(cfg, cfg.codex_home / "config.toml")
     return 0
 
 

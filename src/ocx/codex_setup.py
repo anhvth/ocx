@@ -181,4 +181,4 @@ def restore_codex_config(cfg: Config) -> None:
     bak = _backup(path)
     path.write_text(tomlkit.dumps(doc))
     ui.ok(f"removed ocx settings from {path} (backup: {bak.name if bak else '-'})")
-    ui.info("Codex now uses its built-in OpenAI provider; restart the Codex app to apply.")
+    ui.info("Codex is configured to use its built-in OpenAI provider.")
