@@ -45,6 +45,9 @@ See `examples/config.yaml` in the repo.
 
 | want | do |
 |---|---|
+| interactive terminal menu | `ocx` (in a TTY) or `ocx ui`: live status header, switch Codex provider, toggle/test/remove providers, add providers, start/off/edit/update |
+| choose Codex provider | `ocx select` (interactive picker) or `ocx select openai` / `ocx select ocx` |
+| add a provider easily | `ocx add` (guided presets: Local vLLM, Alibaba Token Plan, Anthropic, OpenRouter, custom; saves keys 0600 and tests `/models`) or `ocx add NAME --url URL` |
 | walk a user through setup | `ocx setup` (interactive): config from the example if missing, Codex login check, hidden prompts for missing `api_key_file` keys (saved 0600), per-provider `/models` check, then offers `start` |
 | first setup / after any change | `ocx start`, then the user restarts the Codex app |
 | update the installed package | `ocx update` (installs and restarts the router; when coming from 0.4.4 or earlier, run `ocx start` once afterward) |

@@ -27,15 +27,24 @@ to your shell's PATH.
 
 ## Configure and run
 
-Sign in to Codex if you want ChatGPT models. For other providers, run
-`ocx init` on a fresh install, then edit `~/.config/ocx/config.yaml`. Use the
-[example config](examples/config.yaml) for provider URLs, API key files, and
-model filters. If OCX reports an existing config, edit that file instead.
+Run `ocx` in a terminal to open the interactive control panel: see router, Codex,
+and provider status at a glance, switch Codex between OpenAI and OCX, toggle or
+test providers, add a new provider, or restart/stop the router.
+
+Direct commands also work in scripts or one-liners:
 
 ```sh
-ocx start
-ocx status
+ocx                  # interactive terminal menu (falls back to `start` when non-interactive)
+ocx select           # pick Codex provider (openai or ocx) interactively, or `ocx select openai|ocx`
+ocx add              # guided provider setup (or `ocx add NAME --url URL`)
+ocx start            # discover models, sync clients, and restart the router
+ocx status           # check live reachability and listed models
 ```
+
+Sign in to Codex if you want ChatGPT models. For other providers, use `ocx add`
+or run `ocx init` on a fresh install and edit `~/.config/ocx/config.yaml`. Use the
+[example config](examples/config.yaml) for provider URLs, API key files, and
+model filters. If OCX reports an existing config, edit that file instead.
 
 Start OCX on the remote host for a Codex session over SSH. OCX refreshes the
 ChatGPT catalog using the version of `codex` on the router's PATH. Keep Codex
