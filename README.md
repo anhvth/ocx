@@ -27,11 +27,13 @@ to your shell's PATH.
 
 ## Configure and run
 
-Run `ocx` in a terminal to choose what to use (`OCX`, `OpenAI`, `Off`, or `Status`).
-When run non-interactively, bare `ocx` falls back to `start`.
+Run `ocx` in a terminal to pick OpenAI (native), any discovered OCX model, or
+`Refresh` / `Off` / `Status`. Picking a model when OCX is already running
+switches it directly without restarting the router. Non-interactively, bare `ocx`
+falls back to `start`.
 
 ```sh
-ocx          # interactive chooser (OCX / OpenAI / Off / Status)
+ocx          # interactive model & mode chooser
 ocx start    # configure all clients and restart the router
 ocx status   # check live reachability and listed models
 ```

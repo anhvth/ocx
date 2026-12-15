@@ -212,6 +212,9 @@ def _discover_provider(p: ProviderCfg) -> tuple[list[Route], bool]:
     try:
         status, data = http_json("GET", f"{p.base_url}/models", headers=headers, timeout=10)
     except (urllib.error.URLError, OSError, TimeoutError) as e:
+        if _is_loopback(p.base_url):
+            ui.info(f"not running locally ({p.base_url}); skipped")
+            return [], True
         ui.warn(f"unreachable ({getattr(e, 'reason', e)}): {p.name} models not listed")
         return [], False
     served: dict[str, dict[str, Any]] | None = None

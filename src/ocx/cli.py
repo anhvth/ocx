@@ -318,7 +318,7 @@ def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
         if missing := included - excluded - listed:
             ui.warn("GPT available but missing from catalog: " + ", ".join(sorted(missing))
                     + " (run `ocx start`)")
-    from .discovery import http_json, provider_headers
+    from .discovery import _is_loopback, http_json, provider_headers
     routes = load_routes()
     for p in cfg.providers:
         if not p.enabled:
@@ -332,6 +332,8 @@ def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
         mine = [r for r in routes if r.provider == p.name]
         if up:
             ui.ok(f"{p.name}: reachable, {len(mine)} model(s) listed in Codex")
+        elif _is_loopback(p.base_url) and not mine:
+            ui.info(f"{p.name}: not running locally ({p.base_url})")
         else:
             ui.warn(f"{p.name}: NOT reachable ({why}); its models are not listed"
                     + (" (the router drops them within a minute)" if mine else ""))

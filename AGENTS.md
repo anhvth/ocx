@@ -6,9 +6,10 @@ User-facing docs live in `README.md`; the operator runbook is `skills/ocx/SKILL.
 ## Design philosophy
 
 1. **For the user: just choose what to use.**
-   Bare `ocx` in a terminal shows current state and a single-screen chooser (`OCX`, `OpenAI`, `Off`,
-   `Status`), runs the selection once, and exits. Keep it instant and friction-free: no nested menus,
-   no dashboards, no interactive forms, and no "press any key to loop" traps.
+   Bare `ocx` in a terminal shows current state and a single-screen chooser (native OpenAI, each
+   available OCX model, plus `Refresh`, `Off`, `Status`), erases the menu once picked, applies the
+   choice quietly with a 1–2 line summary, and exits. Never restart the router just to switch models
+   when OCX is already active, and never dump 25 lines of startup logs after a simple pick.
 2. **One plain YAML file is the source of truth.**
    `~/.config/ocx/config.yaml` is edited directly by the user or their coding agent. Never build
    interactive provider-CRUD wizards or YAML-rewriting helpers inside `ocx` to mutate it.

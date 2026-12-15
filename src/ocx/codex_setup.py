@@ -154,6 +154,20 @@ def apply_codex_config(cfg: Config, d: Discovery, catalog_path: Path) -> None:
     ui.ok(f"updated {path}" + (f" (backup: {bak.name})" if bak else ""))
 
 
+def select_model(cfg: Config, slug: str) -> bool:
+    """Set the active Codex model in config.toml (backup first). Returns True if changed."""
+    path = cfg.codex_home / "config.toml"
+    doc = _load_toml(path)
+    if doc.get("model") == slug:
+        return False
+    bak = _backup(path)
+    doc["model"] = slug
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(tomlkit.dumps(doc))
+    ui.ok(f"Codex model -> {slug}" + (f" (backup: {bak.name})" if bak else ""))
+    return True
+
+
 def select_openai(cfg: Config) -> None:
     """Keep OCX registered for existing threads, but use native defaults for new ones."""
     path = cfg.codex_home / "config.toml"

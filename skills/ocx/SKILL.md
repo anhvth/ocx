@@ -45,7 +45,7 @@ See `examples/config.yaml` in the repo.
 
 | want | do |
 |---|---|
-| choose what to use interactively | `ocx` (in a TTY): single-screen chooser (`OCX`, `OpenAI`, `Off`, `Status`) |
+| choose what to use interactively | `ocx` (in a TTY): single-screen chooser for native OpenAI, any discovered OCX model, or `Refresh` / `Off` / `Status` |
 | walk a user through setup | `ocx setup` (interactive): config from the example if missing, Codex login check, hidden prompts for missing `api_key_file` keys (saved 0600), per-provider `/models` check, then offers `start` |
 | first setup / after any change | `ocx start`, then the user restarts the Codex app |
 | update the installed package | `ocx update` (installs and restarts the router; when coming from 0.4.4 or earlier, run `ocx start` once afterward) |
