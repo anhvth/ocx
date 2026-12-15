@@ -1,7 +1,56 @@
 # AGENTS.md
 
-Notes for coding agents working on ocx. User-facing docs are in README.md; the
-operator runbook is `skills/ocx/SKILL.md`.
+Instructions and design philosophy for AI coding agents working on `ocx`.
+User-facing docs live in `README.md`; the operator runbook is `skills/ocx/SKILL.md`.
+
+## Design philosophy
+
+1. **For the user: just choose what to use.**
+   Bare `ocx` in a terminal shows current state and a single-screen chooser (`OCX`, `OpenAI`, `Off`,
+   `Status`), runs the selection once, and exits. Keep it instant and friction-free: no nested menus,
+   no dashboards, no interactive forms, and no "press any key to loop" traps.
+2. **One plain YAML file is the source of truth.**
+   `~/.config/ocx/config.yaml` is edited directly by the user or their coding agent. Never build
+   interactive provider-CRUD wizards or YAML-rewriting helpers inside `ocx` to mutate it.
+3. **Radical simplicity over features.**
+   Keep the CLI surface small and the dependency list tiny (`aiohttp`, `pyyaml`, `tomlkit`; stdlib only
+   for terminal UI). Prefer deleting code over adding options, aliases, or abstraction layers.
+4. **One generator owns all client configs.**
+   `ocx start` runs discovery once and writes Codex, Claude, and Pi configs from that shared result.
+   Never patch live generated harness files by hand or duplicate model/capability logic across clients.
+
+## How to write and what to write
+
+### Before writing code
+- Ask first: *does this make choosing what to use simpler, or does it add surface area?* Do not add a
+  new subcommand, flag, or interactive screen when editing `config.yaml` or refining an existing path
+  is enough.
+- Read the touched module and its tests before editing so new code matches the existing compact style.
+
+### Code style and boundaries
+- Write concise, direct Python (`>=3.10`): stdlib first, dataclasses and plain functions over class
+  hierarchies, shallow control flow, and clear error messages.
+- Keep each module focused on one job:
+  - `src/ocx/cli.py` — CLI entry point and lifecycle commands (`start`, `swap`, `off`, `status`, `setup`, `update`, `stop`, `serve`, `init`).
+  - `src/ocx/tui.py` — single-screen chooser for bare `ocx` in a TTY (stdlib raw mode only; keep it small and flat, with no submenus or config mutation).
+  - `src/ocx/config.py` — YAML loading, path/key resolution, validation.
+  - `src/ocx/discovery.py` — OpenAI and provider `/models` discovery, route building, verified capability rules.
+  - `src/ocx/router.py`, `transforms.py`, `chat_adapter.py`, `messages_adapter.py`, `anthropic_adapter.py` — HTTP router and protocol translation.
+  - `src/ocx/codex_setup.py`, `claude_setup.py`, `pi_setup.py` — per-client config generation and clean restoration.
+  - `src/ocx/ui.py` — minimal `✓ / ⚠ / ✗` terminal output helpers.
+
+### What NOT to write
+- No multi-screen TUIs, interactive provider/config editors, or YAML-rewriting utilities.
+- No extra UI/CLI dependencies (no `rich`, `textual`, `click`, `inquirer`, etc.).
+- No per-model alias tables, guessed reasoning-effort lists, or automatic inference probes during discovery.
+- No speculative abstractions, unused helpers, or silent fallbacks that hide broken configs.
+- No printing or committing API keys (show at most the last 4 characters).
+
+### Finishing a change
+- Add focused, fast pytest tests using `tmp_path` and `monkeypatch` (never touch the user's live
+  router, `CODEX_HOME`, `~/.claude`, or `~/.pi`).
+- Run `uv run pytest -q` and `git diff --check`.
+- Keep `README.md` and `skills/ocx/SKILL.md` concise and aligned with any user-visible change.
 
 ## Model naming (canonical slugs)
 

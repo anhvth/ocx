@@ -27,22 +27,17 @@ to your shell's PATH.
 
 ## Configure and run
 
-Run `ocx` in a terminal to open the interactive control panel: see router, Codex,
-and provider status at a glance, switch Codex between OpenAI and OCX, toggle or
-test providers, add a new provider, or restart/stop the router.
-
-Direct commands also work in scripts or one-liners:
+Run `ocx` in a terminal to choose what to use (`OCX`, `OpenAI`, `Off`, or `Status`).
+When run non-interactively, bare `ocx` falls back to `start`.
 
 ```sh
-ocx                  # interactive terminal menu (falls back to `start` when non-interactive)
-ocx select           # pick Codex provider (openai or ocx) interactively, or `ocx select openai|ocx`
-ocx add              # guided provider setup (or `ocx add NAME --url URL`)
-ocx start            # discover models, sync clients, and restart the router
-ocx status           # check live reachability and listed models
+ocx          # interactive chooser (OCX / OpenAI / Off / Status)
+ocx start    # configure all clients and restart the router
+ocx status   # check live reachability and listed models
 ```
 
-Sign in to Codex if you want ChatGPT models. For other providers, use `ocx add`
-or run `ocx init` on a fresh install and edit `~/.config/ocx/config.yaml`. Use the
+Sign in to Codex if you want ChatGPT models. For other providers, run `ocx init`
+on a fresh install, then edit `~/.config/ocx/config.yaml`. Use the
 [example config](examples/config.yaml) for provider URLs, API key files, and
 model filters. If OCX reports an existing config, edit that file instead.
 

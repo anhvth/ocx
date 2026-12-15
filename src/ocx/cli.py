@@ -460,45 +460,13 @@ def _is_tty() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def _fallback_setup_config(config_arg: str | None) -> Config:
-    from . import config_edit
-    from .config import DEFAULT_LISTEN, DEFAULT_PROVIDER_ID, resolve_codex_home
-
-    path = config_edit.resolve_config_path(config_arg)
-    raw = config_edit.read_raw_config(path) if path.exists() else {}
-    listen = str(raw.get("listen", DEFAULT_LISTEN))
-    host, _, port = listen.rpartition(":")
-    return Config(
-        path=path if path.exists() else None,
-        codex_home=resolve_codex_home(raw.get("codex_home")),
-        listen_host=host or "127.0.0.1",
-        listen_port=int(port) if port.isdigit() else 11111,
-        provider_id=str(raw.get("provider_id", DEFAULT_PROVIDER_ID)),
-        openai_enabled=True,
-        openai_include=[],
-        providers=[],
-    )
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ocx", usage="ocx [options] [command]",
-                                 description="Interactive terminal tool for managing OCX providers and Codex/Claude/Pi models. "
-                                             "Bare `ocx` opens the interactive menu in a terminal (or runs `start` non-interactively).")
+                                 description="Run bare `ocx` in a terminal to choose what to use (OCX, OpenAI, Off, Status). "
+                                             "Falls back to `start` when non-interactive.")
     ap.add_argument("--config", "-c", metavar="FILE", help="use a different YAML config")
     ap.add_argument("--version", action="version", version=__version__)
     sub = ap.add_subparsers(dest="cmd", prog="ocx", title="commands", metavar="")
-    sel = sub.add_parser("select", aliases=["use"], help="choose Codex provider (openai or ocx) interactively or directly")
-    sel.add_argument("provider", nargs="?", choices=["openai", "ocx"], help="target provider (omit for interactive picker)")
-    add = sub.add_parser("add", help="add a provider interactively or with flags")
-    add.add_argument("name", nargs="?", help="provider name (e.g. local-vllm, alibaba, openrouter)")
-    add.add_argument("--url", help="provider OpenAI-compatible /v1 base_url")
-    add.add_argument("--api-key-file", help="path to API key file")
-    add.add_argument("--api-key-env", help="environment variable holding the API key")
-    add.add_argument("--anthropic-url", help="Anthropic Messages /v1 URL for Claude clients")
-    add.add_argument("--models", help="'auto' or comma-separated upstream model IDs")
-    add.add_argument("--include", help="comma-separated substring filter for auto models")
-    add.add_argument("--wire-api", choices=["responses", "chat", "anthropic"], help="override wire protocol")
-    add.add_argument("--no-start", action="store_true", help="save config without running `ocx start`")
     sub.add_parser("swap", help="switch Codex between OpenAI and OCX",
                    description="Switch Codex between OpenAI and OCX. Leave other clients running. "
                                "Restart Desktop and open a new chat after switching.")
@@ -506,7 +474,6 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("start", aliases=["restart"], help="configure all clients and restart the router")
     sub.add_parser("off", help="restore client defaults and stop the router")
     sub.add_parser("setup", help="set up providers interactively")
-    sub.add_parser("ui", aliases=["tui"], help="open the interactive terminal dashboard")
     sub.add_parser("update", help="install the latest release")
     sub.add_parser("stop", help="stop the router without changing settings")
     sub.add_parser("serve", help="run the router in the foreground")
@@ -514,26 +481,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
 
-    if args.cmd is None:
-        if _is_tty():
-            from .tui import run_tui
-            return run_tui(args.config)
-        cmd = "start"
-    elif args.cmd in ("ui", "tui"):
-        if not _is_tty():
-            ui.err("interactive UI requires a terminal")
-            return 1
-        from .tui import run_tui
-        return run_tui(args.config)
-    elif args.cmd in ("select", "use"):
-        from .tui import run_select
-        return run_select(args.config, args.provider)
-    elif args.cmd == "add":
-        from .tui import run_add
-        return run_add(args.config, args)
-    else:
-        cmd = "start" if args.cmd == "restart" else args.cmd
+    if args.cmd is None and _is_tty():
+        from .tui import run_chooser
+        return run_chooser(args.config)
 
+    cmd = "start" if args.cmd in (None, "restart") else args.cmd
     if cmd == "update":
         return cmd_update(args.config)
     if cmd != "serve":  # The background router is launched by the CLI.
@@ -543,11 +495,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = load(args.config)
     except ConfigError as e:
-        if cmd == "setup":
-            cfg = _fallback_setup_config(args.config)
-        else:
-            ui.err(f"config error: {e}")
-            return 2
+        ui.err(f"config error: {e}")
+        return 2
     return {"start": cmd_start, "swap": cmd_swap, "off": cmd_off, "stop": cmd_stop, "status": cmd_status,
             "serve": cmd_serve, "setup": cmd_setup}[cmd](cfg, args)
 
