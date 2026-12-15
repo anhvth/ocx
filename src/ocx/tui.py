@@ -123,7 +123,7 @@ def _status_summary(config_arg: str | None) -> dict:
     }
 
 
-def _pick(header: list[str], options: list[tuple[str, str, str, str]], initial: int, key_reader: KeyReader) -> str | None:
+def _pick(header: list[str], options: list[tuple[str, str, str, str, str]], initial: int, key_reader: KeyReader) -> str | None:
     """Render an inline arrow-key picker and return the chosen key (or None on cancel)."""
     idx = max(0, min(initial, len(options) - 1))
     is_tty = sys.stdout.isatty()
@@ -137,18 +137,18 @@ def _pick(header: list[str], options: list[tuple[str, str, str, str]], initial: 
             if prev and is_tty:
                 sys.stdout.write(f"\033[{prev}A\r\033[J")
             lines = [*header, "", f"{_s(BOLD, 'Choose what to use')}  {_s(DIM, '↑/↓ · Enter · q quit')}", ""]
-            label_w = max(len(label) for _, label, _, _ in options) + 2
-            badge_w = max(len(badge) for _, _, _, badge in options)
-            for i, (_, label, desc, badge) in enumerate(options):
-                cur = _s(f"{BOLD};{CYAN}", "▸") if i == idx else " "
+            label_w = max(len(label) for _, _, label, _, _ in options) + 2
+            badge_w = max(len(badge) for _, _, _, _, badge in options)
+            for i, (_, icon, label, desc, badge) in enumerate(options):
+                cur = _s(f"{BOLD};{CYAN}", "❯") if i == idx else " "
                 num = f"{i + 1}."
                 lbl = f"{label:<{label_w}}"
                 bdg = f" {_s(ui.GREEN, f'{badge:<{badge_w}}')}" if badge else (f" {' ' * badge_w}" if badge_w else "")
                 hint = f"  {_s(DIM, desc)}" if desc else ""
                 if i == idx:
-                    lines.append(f" {cur} {_s(f'{BOLD};{CYAN}', f'{num} {lbl}')}{bdg}{hint}")
+                    lines.append(f" {cur} {_s(f'{BOLD};{CYAN}', num)} {icon} {_s(f'{BOLD};{CYAN}', lbl)}{bdg}{hint}")
                 else:
-                    lines.append(f" {cur} {_s(DIM, num)} {lbl}{bdg}{hint}")
+                    lines.append(f" {cur} {_s(DIM, num)} {icon} {lbl}{bdg}{hint}")
             sys.stdout.write("\n".join(lines) + "\n")
             sys.stdout.flush()
             prev = len(lines)
@@ -176,15 +176,19 @@ def run_chooser(config_arg: str | None = None, *, key_reader: KeyReader = read_k
     from .codex_setup import select_openai
 
     info = _status_summary(config_arg)
-    router_txt = _s(ui.GREEN, f"running ({info['router_url']})") if info["router_up"] else _s(ui.YELLOW, "stopped")
+    router_url = info["router_url"]
+    router_txt = (
+        f"🟢 {_s(ui.GREEN, f'running ({router_url})')}" if info["router_up"]
+        else f"🟡 {_s(ui.YELLOW, 'stopped')}"
+    )
     codex_txt = (
-        _s(ui.GREEN, "OCX") if info["codex_mode"] == "ocx"
-        else _s(CYAN, "OpenAI") if info["codex_mode"] == "openai"
-        else _s(ui.YELLOW, info["codex_mode"])
+        f"⚡ {_s(ui.GREEN, 'OCX')}" if info["codex_mode"] == "ocx"
+        else f"🤖 {_s(CYAN, 'OpenAI')}" if info["codex_mode"] == "openai"
+        else f"⚠ {_s(ui.YELLOW, info['codex_mode'])}"
     )
     header = [
-        f"{_s(BOLD, f'ocx {__version__}')}  {_s(DIM, '·')}  Router: {router_txt}  {_s(DIM, '·')}  Codex: {codex_txt}",
-        _s(DIM, f"Config: {_short_path(info['cfg_path'])}"),
+        f"🔀 {_s(BOLD, f'ocx {__version__}')}  {_s(DIM, '·')}  {router_txt}  {_s(DIM, '·')}  Codex: {codex_txt}",
+        f"📁 {_s(DIM, _short_path(info['cfg_path']))}",
     ]
     if info["cfg_error"]:
         header.append(_s(ui.YELLOW, f"⚠ {info['cfg_error']}"))
@@ -193,14 +197,14 @@ def run_chooser(config_arg: str | None = None, *, key_reader: KeyReader = read_k
         f"{p} ({info['counts'].get(p, 0)})" if info["counts"].get(p) else p for p in info["providers"]
     )
     ocx_desc = f"ChatGPT + {prov_desc}" if prov_desc else "ChatGPT + custom providers"
-    ocx_badge = "[active]" if info["codex_mode"] == "ocx" and info["router_up"] else ""
-    oai_badge = "[active]" if info["codex_mode"] == "openai" else ""
+    ocx_badge = "✓ active" if info["codex_mode"] == "ocx" and info["router_up"] else ""
+    oai_badge = "✓ active" if info["codex_mode"] == "openai" else ""
 
     options = [
-        ("ocx", "OCX", ocx_desc, ocx_badge),
-        ("openai", "OpenAI", "built-in OpenAI for Codex (no custom catalog)", oai_badge),
-        ("off", "Off", "stop router and restore all clients", ""),
-        ("status", "Status", "check live providers and models", ""),
+        ("ocx", "⚡", "OCX", ocx_desc, ocx_badge),
+        ("openai", "🤖", "OpenAI", "built-in OpenAI for Codex (no custom catalog)", oai_badge),
+        ("off", "🛑", "Off", "stop router and restore all clients", ""),
+        ("status", "📊", "Status", "check live providers and models", ""),
     ]
     initial = 1 if info["codex_mode"] == "ocx" and info["router_up"] else 0
 
