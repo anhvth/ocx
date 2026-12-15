@@ -24,6 +24,14 @@ def test_render_landing_escapes_model_slugs():
     assert "300K" in page and "1M" in page
 
 
+def test_router_overview_keeps_catalog_and_limits_before_response_history():
+    page = render_landing("1", "https://example.test/v1", [])
+    history = page.index('id="message-rows"')
+    assert page.index("No models available.") < history
+    assert page.index('id="usage-body"') < history
+    assert 'data-copy="https://example.test/v1"' in page
+
+
 def test_landing_is_public_while_api_stays_protected(tmp_path, monkeypatch):
     catalog = tmp_path / "catalog.json"
     catalog.write_text('{"models": []}')

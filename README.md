@@ -52,7 +52,8 @@ Select a model in the Codex picker to set your default. Without an explicit
 `model` in Codex's `config.toml`, Codex selects by catalog priority.
 
 Open the [local dashboard](http://127.0.0.1:11111/) on the router host to see
-models and recent token usage. If a model is missing, check the provider
+models, Codex limits and token usage. Copy the API endpoint at the top or scroll
+to the latest 100 responses. If a model is missing, check the provider
 messages from `ocx start` and the router log in `~/.local/state/ocx/`.
 
 Run `ocx swap` to toggle Codex between built-in OpenAI and OCX. Restart Desktop
