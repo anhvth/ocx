@@ -1,14 +1,4 @@
-"""ocx: one command to put custom models into Codex (Desktop app + CLI).
-
-  ocx            same as `start`
-  ocx start      discover models, write Codex config, (re)start the router
-  ocx restart    same as `start`
-  ocx off        stop the router and put Codex back to its defaults
-  ocx status     what is running and which models Codex sees
-  ocx init       write an example config to ~/.config/ocx/config.yaml
-  ocx setup      guided walk-through: config, provider keys, login checks, start
-  ocx update     install and activate the current published version
-"""
+"""Manage model providers for Codex, Claude and Pi."""
 
 from __future__ import annotations
 
@@ -209,6 +199,16 @@ def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
     save_routes(d.routes)
     catalog = write_catalog(build_catalog(d))
     ui.ok(f"model catalog: {catalog} ({len(d.openai_models)} ChatGPT + {len(d.routes)} custom)")
+    if getattr(args, "cmd", None) == "swap":
+        if not h:
+            try:
+                _spawn_router(cfg)
+            except RuntimeError as e:
+                ui.err(str(e))
+                return 1
+        apply_codex_config(cfg, d, catalog)
+        ui.ok(f"Codex now uses {cfg.provider_id}")
+        return 0
     apply_codex_config(cfg, d, catalog)
 
     ui.head("Claude")
@@ -235,6 +235,24 @@ def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
     ui.info("Codex Desktop: quit and reopen it if the old model list is still shown.")
     ui.info("Claude Code sees the new models now; restart Pi to refresh /model (Ctrl+S saves the default).")
     ui.info("Turn it off any time with: ocx off")
+    return 0
+
+
+def cmd_swap(cfg: Config, args: argparse.Namespace) -> int:
+    from .codex_setup import _load_toml, select_openai
+
+    path = cfg.codex_home / "config.toml"
+    provider = _load_toml(path).get("model_provider", "openai")
+    if provider in (cfg.provider_id, *SERVICE_IDS):
+        select_openai(cfg)
+    elif provider == "openai":
+        if result := cmd_start(cfg, args):
+            return result
+    else:
+        ui.err(f"Codex uses another provider ({provider}); leaving it unchanged")
+        return 1
+    _restart_stale_codex(cfg, path)
+    ui.info("Restart Codex Desktop and open a new thread to use the selected provider.")
     return 0
 
 
@@ -439,18 +457,21 @@ def cmd_setup(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="ocx", description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", "-c", help=f"YAML config (default {DEFAULT_CONFIG})")
+    ap = argparse.ArgumentParser(prog="ocx", usage="ocx [options] [command]",
+                                 description="Run ocx swap to switch Codex providers. Bare ocx runs start.")
+    ap.add_argument("--config", "-c", metavar="FILE", help="use a different YAML config")
     ap.add_argument("--version", action="version", version=__version__)
-    sub = ap.add_subparsers(dest="cmd")
-    sub.add_parser("start", aliases=["restart"], help="discover + configure Codex + (re)start router")
-    for name, h in [("off", "stop router and restore Codex defaults"),
-                    ("stop", "stop the router only"), ("status", "show state"),
-                    ("serve", "run the router in the foreground"),
-                    ("setup", "guided walk-through: config, keys, login checks, start"),
-                    ("update", "install and activate the current published version")]:
-        sub.add_parser(name, help=h)
+    sub = ap.add_subparsers(dest="cmd", prog="ocx", title="commands", metavar="")
+    sub.add_parser("swap", help="switch Codex between OpenAI and OCX",
+                   description="Switch Codex between OpenAI and OCX. Leave other clients running. "
+                               "Restart Desktop and open a new chat after switching.")
+    sub.add_parser("status", help="show the active provider, router and models")
+    sub.add_parser("start", aliases=["restart"], help="configure all clients and restart the router")
+    sub.add_parser("off", help="restore client defaults and stop the router")
+    sub.add_parser("setup", help="set up providers interactively")
+    sub.add_parser("update", help="install the latest release")
+    sub.add_parser("stop", help="stop the router without changing settings")
+    sub.add_parser("serve", help="run the router in the foreground")
     p = sub.add_parser("init", help="write an example config")
     p.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
@@ -466,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as e:
         ui.err(f"config error: {e}")
         return 2
-    return {"start": cmd_start, "off": cmd_off, "stop": cmd_stop, "status": cmd_status,
+    return {"start": cmd_start, "swap": cmd_swap, "off": cmd_off, "stop": cmd_stop, "status": cmd_status,
             "serve": cmd_serve, "setup": cmd_setup}[cmd](cfg, args)
 
 

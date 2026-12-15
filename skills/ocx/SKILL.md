@@ -53,6 +53,7 @@ See `examples/config.yaml` in the repo.
 | add Claude models | set `$ANTHROPIC_API_KEY` (or `anthropic: {api_key_file: ...}`), `start` again; pick `anthropic/claude-*` |
 | same models in Claude Code (`claude`, `cl`) / Claude app | nothing extra: `start` writes `~/.claude/settings.json` + the app's gateway profile; add `anthropic_url:` to providers that have one |
 | fix a context window | set `context_window` on the model (vLLM reports it itself with `models: auto`) |
+| toggle Codex only | `ocx swap` switches OpenAI ↔ OCX, leaving the router available. Native mode clears the URL override and routed startup model after backup. Restart Desktop and open a new thread. |
 | back to plain Codex | `ocx off` (stops router, removes the 3 keys); if a routed model was selected, pick a built-in one |
 | what is going on | `ocx status`; log `~/.local/state/ocx/router.log` |
 | new machine | `uvx --from https://github.com/anhvth/ocx/archive/refs/heads/main.tar.gz ocx start` |

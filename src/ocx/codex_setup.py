@@ -114,6 +114,8 @@ def _backup(path: Path) -> Path | None:
     if not path.exists():
         return None
     dst = path.with_name(f"config.toml.bak-ocx-{time.strftime('%Y%m%d-%H%M%S')}")
+    if dst.exists():
+        dst = dst.with_name(f"{dst.name}-{time.time_ns()}")
     shutil.copy2(path, dst)
     return dst
 
@@ -150,6 +152,22 @@ def apply_codex_config(cfg: Config, d: Discovery, catalog_path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(after)
     ui.ok(f"updated {path}" + (f" (backup: {bak.name})" if bak else ""))
+
+
+def select_openai(cfg: Config) -> None:
+    """Keep OCX registered for existing threads, but use native defaults for new ones."""
+    path = cfg.codex_home / "config.toml"
+    doc = _load_toml(path)
+    doc["model_provider"] = "openai"
+    doc.pop("model_catalog_json", None)
+    if doc.pop("openai_base_url", None) is not None:
+        ui.info("Removed openai_base_url for direct OpenAI access. The override stays in the backup.")
+    if "/" in doc.get("model", ""):
+        del doc["model"]
+        ui.info("Using the built-in startup model because the selected model requires OCX.")
+    bak = _backup(path)
+    path.write_text(tomlkit.dumps(doc))
+    ui.ok(f"Codex now uses OpenAI (backup: {bak})")
 
 
 def restore_codex_config(cfg: Config) -> None:

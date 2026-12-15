@@ -49,6 +49,12 @@ Open the [local dashboard](http://127.0.0.1:11111/) on the router host to see
 models and recent token usage. If a model is missing, check the provider
 messages from `ocx start` and the router log in `~/.local/state/ocx/`.
 
+Run `ocx swap` to toggle Codex between built-in OpenAI and OCX. Restart Desktop
+and start a new thread. The router stays available for other clients. Switching
+to OpenAI removes the custom catalog, any `openai_base_url` override and any
+provider-prefixed startup model. The original values remain in the printed
+config backup. Switching back regenerates OCX settings.
+
 Run `ocx off` to stop the router and restore client settings. OCX restarts a
 managed Codex app-server that predates the restored config. For an unmanaged
 app-server, reconnect the client to reload its settings. Existing installs can
