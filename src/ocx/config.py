@@ -6,6 +6,7 @@ Everything is optional: with no config file the tool serves only your ChatGPT mo
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ STATE_DIR = LEGACY_STATE_DIR if LEGACY_STATE_DIR.is_dir() and not DEFAULT_STATE_
 DEFAULT_LISTEN = "127.0.0.1:11111"
 DEFAULT_CONTEXT = 128_000
 DEFAULT_EFFORTS = ["low", "medium", "high"]
+DEFAULT_REFRESH_INTERVAL_HOURS = 6.0
 ANTHROPIC_BASE = "https://api.anthropic.com/v1"
 ANTHROPIC_CONTEXT = 200_000
 
@@ -81,6 +83,7 @@ class Config:
     max_context_window: int | None = None
     openai_context: dict[str, int] = field(default_factory=dict)
     openai_exclude_regex: re.Pattern[str] | None = None
+    refresh_interval_hours: float = DEFAULT_REFRESH_INTERVAL_HOURS
 
     @property
     def anthropic_base(self) -> str:
@@ -145,6 +148,15 @@ def _model(entry: Any) -> ModelCfg:
         default_effort=opts.get("default_effort"),
         input_modalities=opts.get("input_modalities"),
     )
+
+
+def _refresh_interval_hours(raw: dict[str, Any]) -> float:
+    value = raw.get("refresh_interval_hours", DEFAULT_REFRESH_INTERVAL_HOURS)
+    if value is None:
+        return DEFAULT_REFRESH_INTERVAL_HOURS
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ConfigError("refresh_interval_hours must be a non-negative number")
+    return float(value)
 
 
 def _exclude_regex(raw: dict[str, Any], section: str) -> re.Pattern[str] | None:
@@ -253,6 +265,7 @@ def load(path: str | os.PathLike[str] | None = None) -> Config:
         max_context_window=int(raw["max_context_window"]) if raw.get("max_context_window") else None,
         openai_context={str(k): int(v) for k, v in (openai.get("context_window") or {}).items()},
         openai_exclude_regex=_exclude_regex(openai, "openai"),
+        refresh_interval_hours=_refresh_interval_hours(raw),
     )
 
 

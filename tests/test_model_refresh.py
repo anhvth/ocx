@@ -5,7 +5,7 @@ import urllib.error
 
 import pytest
 
-from ocx import codex_setup, config, discovery, pi_setup, router
+from ocx import claude_setup, codex_setup, config, discovery, pi_setup, router
 
 
 def model_config(tmp_path):
@@ -129,7 +129,9 @@ def test_monitor_syncs_gpt_changes_without_route_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(router, "_quiet_discover", lambda cfg: (
         discovery.Discovery(discovery.OpenAIAuth("chatgpt"), next(results), []), ""))
     synced = []
+    claude_synced = []
     monkeypatch.setattr(pi_setup, "apply_pi_config", lambda cfg, d: synced.append(d.openai_models))
+    monkeypatch.setattr(claude_setup, "apply_claude_config", lambda cfg, d: claude_synced.append(d.openai_models))
     ticks = 0
 
     async def tick(_):
@@ -142,6 +144,7 @@ def test_monitor_syncs_gpt_changes_without_route_changes(tmp_path, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(router.Router(model_config(tmp_path)).watch_providers())
     assert synced == rounds  # The unchanged fourth round must not rewrite Pi settings.
+    assert claude_synced == rounds  # Claude settings stay in sync too, with no churn when unchanged.
     assert json.loads(catalog_path.read_text())["models"] == rounds[-1]
 
 
@@ -296,6 +299,7 @@ def test_monitor_keeps_transient_routes_with_grace_and_drops_on_auth_or_expiry(t
     )
     monkeypatch.setattr(router, "load_routes", lambda: [alibaba, local])
     monkeypatch.setattr(router, "router_token", lambda: "test")
+    monkeypatch.setattr(router, "HEALTH_INTERVAL", 0)
     monkeypatch.setattr(router, "ROUTE_GRACE_SECONDS", 600)
     catalog_path = tmp_path / "catalog.json"
     monkeypatch.setattr(codex_setup, "CATALOG", catalog_path)
@@ -303,9 +307,10 @@ def test_monitor_keeps_transient_routes_with_grace_and_drops_on_auth_or_expiry(t
     codex_setup.write_catalog(codex_setup.build_catalog(
         discovery.Discovery(discovery.OpenAIAuth("none"), [], [alibaba, local])))
 
-    saved, synced, logs = [], [], []
+    saved, synced, claude_synced, logs = [], [], [], []
     monkeypatch.setattr(discovery, "save_routes", lambda routes: saved.append([r.slug for r in routes]))
     monkeypatch.setattr(pi_setup, "apply_pi_config", lambda c, d: synced.append([r.slug for r in d.routes]))
+    monkeypatch.setattr(claude_setup, "apply_claude_config", lambda c, d: claude_synced.append([r.slug for r in d.routes]))
     monkeypatch.setattr(router, "_log", logs.append)
 
     clock = [1000.0]
@@ -357,6 +362,7 @@ def test_monitor_keeps_transient_routes_with_grace_and_drops_on_auth_or_expiry(t
     assert instance.routes == {}
     assert saved == [[alibaba.slug], []]
     assert synced == [[alibaba.slug], []]
+    assert claude_synced == [[alibaba.slug], []]
     assert any("alibaba: /models reachable again" in line for line in logs)
     assert any("authentication failed (HTTP 401)" in line for line in logs)
     assert sum("keeping existing routes" in line for line in logs) == 2  # round 1 and round 5 only
@@ -406,7 +412,7 @@ def test_cmd_start_stops_previous_router_before_writing_and_reconciles_live_refr
     import argparse
     import time
     from concurrent.futures import ThreadPoolExecutor
-    from ocx import claude_setup, cli
+    from ocx import cli
 
     now = time.time()
     alibaba = discovery.Route(slug="alibaba/deepseek-v4.1-flash-1214", provider="alibaba",
@@ -417,8 +423,10 @@ def test_cmd_start_stops_previous_router_before_writing_and_reconciles_live_refr
         path=None, codex_home=tmp_path, listen_host="127.0.0.1", listen_port=0,
         provider_id="ocx", openai_enabled=True, openai_include=[],
         providers=[config.ProviderCfg(name="alibaba", base_url="https://alibaba.example/v1", models_auto=True)],
+        refresh_interval_hours=0.0,
     )
     events = []
+    monkeypatch.setattr(router, "HEALTH_INTERVAL", None)
     monkeypatch.setattr(codex_setup, "STATE_DIR", tmp_path)
     monkeypatch.setattr(codex_setup, "CATALOG", tmp_path / "catalog.json")
     monkeypatch.setattr(discovery, "STATE_DIR", tmp_path)
@@ -491,6 +499,7 @@ def test_healthy_ticks_do_not_churn_pi_and_refresh_discovered_at_for_grace(tmp_p
     monkeypatch.setattr(router.time, "time", lambda: clock[0])
     monkeypatch.setattr(discovery.time, "time", lambda: clock[0])
     monkeypatch.setattr(router, "router_token", lambda: "test")
+    monkeypatch.setattr(router, "HEALTH_INTERVAL", 0)
     monkeypatch.setattr(router, "ROUTE_GRACE_SECONDS", 600)
     monkeypatch.setattr(codex_setup, "STATE_DIR", tmp_path)
     monkeypatch.setattr(codex_setup, "CATALOG", tmp_path / "catalog.json")
@@ -504,6 +513,7 @@ def test_healthy_ticks_do_not_churn_pi_and_refresh_discovered_at_for_grace(tmp_p
 
     synced, logs = [], []
     monkeypatch.setattr(pi_setup, "apply_pi_config", lambda c, d: synced.append(len(d.routes)))
+    monkeypatch.setattr(claude_setup, "apply_claude_config", lambda c, d: synced.append(len(d.routes)))
     monkeypatch.setattr(router, "_log", logs.append)
 
     rounds = [
@@ -562,3 +572,192 @@ def test_healthy_ticks_do_not_churn_pi_and_refresh_discovered_at_for_grace(tmp_p
     kept = discovery.reconcile_transient_routes(
         cfg, d, list(persisted.values()), {"alibaba"}, now=1700.0, grace_seconds=600)
     assert kept == {"alibaba"} and [r.slug for r in d.routes] == ["alibaba/m1"]
+
+
+def test_refresh_interval_hours_config_and_router_default(tmp_path, monkeypatch):
+    monkeypatch.setattr(router, "load_routes", lambda: [])
+    monkeypatch.setattr(router, "router_token", lambda: "test")
+    monkeypatch.setattr(router, "HEALTH_INTERVAL", None)
+
+    path = tmp_path / "ocx.yaml"
+    path.write_text("openai:\n  enabled: true\n")
+    cfg = config.load(path)
+    assert cfg.refresh_interval_hours == 6.0
+    assert router.Router(cfg).refresh_interval() == 6 * 3600
+
+    path.write_text("refresh_interval_hours: 1.5\n")
+    cfg = config.load(path)
+    assert cfg.refresh_interval_hours == 1.5
+    assert router.Router(cfg).refresh_interval() == 5400.0
+
+    # Env override wins when explicitly set.
+    monkeypatch.setattr(router, "HEALTH_INTERVAL", 45.0)
+    assert router.Router(cfg).refresh_interval() == 45.0
+
+    # Zero disables the background monitor.
+    monkeypatch.setattr(router, "HEALTH_INTERVAL", None)
+    path.write_text("refresh_interval_hours: 0\n")
+    disabled = router.Router(config.load(path))
+
+    async def check_disabled():
+        await disabled.on_startup(None)
+        assert getattr(disabled, "monitor", None) is None
+        await disabled.on_cleanup(None)
+
+    asyncio.run(check_disabled())
+
+
+@pytest.mark.parametrize("value", ["-1", "'6'", "true", ".inf", ".nan"])
+def test_invalid_refresh_interval_hours_is_a_config_error(tmp_path, value):
+    path = tmp_path / "ocx.yaml"
+    path.write_text(f"refresh_interval_hours: {value}\n")
+    with pytest.raises(config.ConfigError, match="refresh_interval_hours"):
+        config.load(path)
+
+
+def test_glob_patterns_in_models_and_include_match_new_releases(tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery, "_detect_wire", lambda *a: "responses")
+    served = [
+        {"id": "qwen4-max"},
+        {"id": "qwen-4-plus"},
+        {"id": "qwen3.8-max"},
+        {"id": "glm-5.3"},
+        {"id": "glm-5.4"},
+        {"id": "deepseek-v4.1-flash-1214"},
+        {"id": "deepseek-v4.2-pro"},
+        {"id": "wan3.0-video"},
+    ]
+    monkeypatch.setattr(discovery, "http_json", lambda *a, **k: (200, {"data": served}))
+
+    # Explicit models list with globs inherits family metadata, keeps exact-entry precedence,
+    # avoids duplicates, and respects exclude_regex before probing.
+    path = tmp_path / "ocx.yaml"
+    path.write_text("""\
+providers:
+  alibaba:
+    base_url: https://example.test/v1
+    exclude_regex: '^glm-5\\.3$'
+    models:
+      - qwen4*: {context_window: 300000, input_modalities: [text, image]}
+      - qwen-4*: {context_window: 300000, input_modalities: [text, image]}
+      - qwen3.8-max: {context_window: 983616, max_output_tokens: 131072, display_name: Qwen 3.8 Max}
+      - glm*: {context_window: 1048576, max_output_tokens: 131072, display_name: Ignored On Glob}
+      - deepseek-v4.1-flash-1214: {context_window: 1048576, max_output_tokens: 393216}
+      - deepseek*: {context_window: 500000, max_output_tokens: 65536}
+      - nonexistent-family*: {context_window: 128000}
+""")
+    cfg = config.load(path)
+    routes, ok = discovery._discover_provider(cfg.providers[0])
+    assert ok
+    by_slug = {r.slug: r for r in routes}
+    assert list(by_slug) == [
+        "alibaba/qwen4-max",
+        "alibaba/qwen-4-plus",
+        "alibaba/qwen3.8-max",
+        "alibaba/glm-5.4",
+        "alibaba/deepseek-v4.1-flash-1214",
+        "alibaba/deepseek-v4.2-pro",
+    ]
+    assert by_slug["alibaba/qwen4-max"].input_modalities == ["text", "image"]
+    assert by_slug["alibaba/glm-5.4"].context_window == 1_048_576
+    assert by_slug["alibaba/glm-5.4"].max_output_tokens == 131_072
+    assert by_slug["alibaba/glm-5.4"].display_name is None
+    assert by_slug["alibaba/qwen3.8-max"].display_name == "Qwen 3.8 Max"
+    # Exact entry wins over later glob for deepseek-v4.1-flash-1214.
+    assert by_slug["alibaba/deepseek-v4.1-flash-1214"].max_output_tokens == 393_216
+    assert by_slug["alibaba/deepseek-v4.2-pro"].max_output_tokens == 65_536
+    # Cached routes discovered via globs pass compatible_route validation.
+    assert all(discovery.compatible_route(r, cfg.providers[0]) for r in routes)
+
+    # models: auto + include supports both globs and plain substrings.
+    auto_provider = config.ProviderCfg(
+        name="alibaba", base_url="https://example.test/v1", models_auto=True,
+        include=["qwen-4*", "glm*", "deepseek*", "qwen4"],
+    )
+    auto_routes, ok = discovery._discover_provider(auto_provider)
+    assert ok
+    assert [r.upstream_model for r in auto_routes] == [
+        "qwen4-max", "qwen-4-plus", "glm-5.3", "glm-5.4", "deepseek-v4.1-flash-1214", "deepseek-v4.2-pro",
+    ]
+    assert all(discovery.compatible_route(r, auto_provider) for r in auto_routes)
+
+
+def test_six_hour_refresh_picks_up_new_release_and_syncs_all_clients(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    state = tmp_path / "state"
+    codex_home = tmp_path / "codex"
+    claude_home = tmp_path / "claude"
+    pi_home = tmp_path / "pi"
+    for d in (state, codex_home, claude_home, pi_home):
+        d.mkdir()
+
+    monkeypatch.setattr(config, "STATE_DIR", state)
+    monkeypatch.setattr(config, "TOKEN_FILE", state / "token")
+    monkeypatch.setattr(discovery, "STATE_DIR", state)
+    monkeypatch.setattr(codex_setup, "STATE_DIR", state)
+    monkeypatch.setattr(codex_setup, "CATALOG", state / "model-catalog.json")
+    monkeypatch.setattr(claude_setup, "CLAUDE_HOME", claude_home)
+    monkeypatch.setattr(claude_setup, "SETTINGS", claude_home / "settings.json")
+    monkeypatch.setattr(claude_setup, "DESKTOP", tmp_path / "no-desktop")
+    monkeypatch.setattr(claude_setup, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(pi_home))
+    monkeypatch.setattr(router, "HEALTH_INTERVAL", None)
+    monkeypatch.setattr(discovery, "_detect_wire", lambda *a: "responses")
+
+    # Existing Claude user settings + startup model must survive auto-refresh.
+    (claude_home / "settings.json").write_text(json.dumps({"theme": "dark", "model": "claude-sonnet-5-5"}))
+
+    cfg = config.Config(
+        path=None, codex_home=codex_home, listen_host="127.0.0.1", listen_port=11111,
+        provider_id="ocx", openai_enabled=False, openai_include=[],
+        providers=[config.ProviderCfg(
+            name="alibaba", base_url="https://example.test/v1",
+            anthropic_url="https://example.test/anthropic/v1",
+            models=[
+                config.ModelCfg(id="qwen4*", context_window=300_000, input_modalities=["text", "image"]),
+                config.ModelCfg(id="glm*", context_window=500_000, max_output_tokens=131_072),
+                config.ModelCfg(id="deepseek*", context_window=500_000, max_output_tokens=393_216),
+            ],
+        )],
+    )
+
+    # Initial state before glm-5.4 release.
+    upstream_models = [{"id": "qwen4-max"}, {"id": "glm-5.3"}, {"id": "deepseek-v4.1-flash-1214"}]
+    monkeypatch.setattr(discovery, "http_json", lambda *a, **k: (200, {"data": list(upstream_models)}))
+    initial = discovery.discover(cfg)
+    discovery.save_routes(initial.routes)
+    codex_setup.write_catalog(codex_setup.build_catalog(initial))
+    claude_setup.apply_claude_config(cfg, initial)
+    pi_setup.apply_pi_config(cfg, initial)
+
+    # Provider releases glm-5.4 and deepseek-v4.2-flash.
+    upstream_models.extend([{"id": "glm-5.4"}, {"id": "deepseek-v4.2-flash"}])
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) > 1:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(router.asyncio, "sleep", fake_sleep)
+    instance = router.Router(cfg)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(instance.watch_providers())
+
+    assert sleeps == [6 * 3600, 6 * 3600]
+    expected_slugs = [
+        "alibaba/qwen4-max", "alibaba/glm-5.3", "alibaba/glm-5.4",
+        "alibaba/deepseek-v4.1-flash-1214", "alibaba/deepseek-v4.2-flash",
+    ]
+    assert list(instance.routes) == expected_slugs
+    assert [r.slug for r in discovery.load_routes()] == expected_slugs
+    assert [m["slug"] for m in json.loads((state / "model-catalog.json").read_text())["models"]] == expected_slugs
+
+    claude_settings = json.loads((claude_home / "settings.json").read_text())
+    assert claude_settings["theme"] == "dark" and claude_settings["model"] == "claude-sonnet-5-5"
+    assert [o["model"] for o in claude_settings["modelPicker"]["options"]] == expected_slugs
+
+    pi_models = json.loads((pi_home / "models.json").read_text())["providers"]["ocx"]["models"]
+    assert [m["id"] for m in pi_models] == expected_slugs

@@ -194,8 +194,10 @@ def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
     d = discover(cfg)
     if h and d.transient_failures:
         # Preserve non-expired compatible routes the live router is already serving during a transient 5xx blip.
+        from .router import refresh_grace_seconds
         live_providers = {s.split("/", 1)[0] for s in (h.get("routes") or []) if isinstance(s, str) and "/" in s}
-        kept = reconcile_transient_routes(cfg, d, load_routes(), live_providers, grace_seconds=ROUTE_GRACE_SECONDS)
+        kept = reconcile_transient_routes(
+            cfg, d, load_routes(), live_providers, grace_seconds=refresh_grace_seconds(cfg))
         if kept:
             d.errors = max(0, d.errors - len(kept))
             for name in sorted(kept):
@@ -358,7 +360,7 @@ def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
         elif mine and transient:
             ui.warn(f"{p.name}: NOT reachable ({why}); keeping {len(mine)} cached model(s) briefly until /models recovers")
         elif mine:
-            ui.warn(f"{p.name}: NOT reachable ({why}); {len(mine)} model(s) still cached (the router drops them within a minute)")
+            ui.warn(f"{p.name}: NOT reachable ({why}); {len(mine)} model(s) still cached (dropped on the next refresh or `ocx start`)")
         else:
             ui.warn(f"{p.name}: NOT reachable ({why}); its models are not listed")
         for r in mine:

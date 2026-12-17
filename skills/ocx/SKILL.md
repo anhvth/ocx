@@ -21,17 +21,20 @@ Repo: https://github.com/anhvth/ocx (source in `~/projects/ocx`).
   block. Other providers speak `/responses` or `/chat/completions` (auto-detected).
 - The model picker and context window come from the catalog JSON the tool writes
   (`~/.local/state/ocx/model-catalog.json`).
-- The router refreshes the live GPT catalog and providers every 60 seconds (Codex's GPT cache is the
-  offline fallback). Omit `include` and use `models: auto` for providers to discover new releases.
+- The router refreshes the live GPT catalog and providers every 6 hours by default
+  (`refresh_interval_hours` in `config.yaml`, `0` to disable; `OCX_HEALTH_INTERVAL` overrides in
+  seconds), hot-reloading routes and regenerating Codex, Claude, and Pi configs on changes (Codex's
+  GPT cache is the offline fallback). Use `models: auto` or glob patterns (`qwen4*`, `glm*`,
+  `deepseek*`) in `models:` / `include:` to discover new releases automatically.
   Use `exclude_regex` under `openai`, `anthropic`, or a provider to hide matches by upstream model ID.
-  Restart Codex/Pi to load catalog changes; a running Codex app-server keeps its old model list.
+  Restart Codex/Pi/Claude clients to load catalog changes; a running Codex app-server keeps its old model list.
 - One router per machine. A Desktop chat on an SSH remote runs its app-server on the remote host,
   so the remote needs its own `start`.
 
 ## Everything the user edits
 
 `~/.config/ocx/config.yaml` (create with `ocx init`). Fields: `codex_home`
-(list of candidates; `$CODEX_HOME` wins), `listen`, `openai.{enabled,include,exclude_regex,context_window: {slug: cap}}`, `max_context_window` (cap for every model),
+(list of candidates; `$CODEX_HOME` wins), `listen`, `refresh_interval_hours` (default `6`; `0` disables), `openai.{enabled,include,exclude_regex,context_window: {slug: cap}}`, `max_context_window` (cap for every model),
 `anthropic.{enabled, api_key|api_key_env|api_key_file, base_url, models, include, exclude_regex}` (built-in Claude
 provider; key defaults to `$ANTHROPIC_API_KEY`, base_url to `https://api.anthropic.com/v1`),
 `claude_app.ssh_hosts` (Claude app SSH sessions via a public tunnel),

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import base64
+import fnmatch
 import json
 import os
 import re
@@ -19,12 +20,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from . import ui
-from .config import ANTHROPIC_CONTEXT, DEFAULT_CONTEXT, DEFAULT_EFFORTS, STATE_DIR, Config, ProviderCfg
+from .config import ANTHROPIC_CONTEXT, DEFAULT_CONTEXT, DEFAULT_EFFORTS, STATE_DIR, Config, ModelCfg, ProviderCfg
 
 CHATGPT_BASE = "https://chatgpt.com/backend-api/codex"
 OPENAI_API_BASE = "https://api.openai.com/v1"
@@ -234,6 +235,41 @@ def _fetch_models(p: ProviderCfg, headers: dict[str, str]) -> tuple[int, Any]:
     raise AssertionError("unreachable")
 
 
+def _is_glob(pattern: str) -> bool:
+    return any(ch in pattern for ch in "*?[")
+
+
+def _matches_pattern(model_id: str, pattern: str) -> bool:
+    if _is_glob(pattern):
+        return fnmatch.fnmatchcase(model_id.lower(), pattern.lower())
+    return pattern in model_id
+
+
+def _expand_models(p: ProviderCfg, served: dict[str, dict[str, Any]] | None) -> list[ModelCfg]:
+    if p.models_auto:
+        assert served is not None
+        return [ModelCfg(id=mid) for mid in served if not p.include or any(_matches_pattern(mid, pat) for pat in p.include)]
+    exact_ids = {m.id for m in p.models if not _is_glob(m.id)}
+    wanted: list[ModelCfg] = []
+    seen: set[str] = set()
+    for m in p.models:
+        if not _is_glob(m.id):
+            if m.id not in seen:
+                seen.add(m.id)
+                wanted.append(m)
+            continue
+        if served is None:
+            ui.warn(f"{m.id}: wildcard model pattern needs /models; skipped")
+            continue
+        for mid in served:
+            if mid in seen or mid in exact_ids:
+                continue
+            if fnmatch.fnmatchcase(mid.lower(), m.id.lower()):
+                seen.add(mid)
+                wanted.append(replace(m, id=mid, display_name=None))
+    return wanted
+
+
 def compatible_route(route: Route, provider: ProviderCfg | None, max_context_window: int | None = None) -> bool:
     """Return True only if a cached route still matches the provider's current config and caps."""
     if provider is None or not provider.enabled or route.base_url != provider.base_url:
@@ -245,8 +281,13 @@ def compatible_route(route: Route, provider: ProviderCfg | None, max_context_win
     if provider.exclude_regex and provider.exclude_regex.search(route.upstream_model):
         return False
     if provider.models_auto:
-        return not provider.include or any(s in route.upstream_model for s in provider.include)
-    model = next((m for m in provider.models if m.id == route.upstream_model), None)
+        return not provider.include or any(_matches_pattern(route.upstream_model, pat) for pat in provider.include)
+    model = next((m for m in provider.models if not _is_glob(m.id) and m.id == route.upstream_model), None)
+    matched_glob = False
+    if model is None:
+        model = next((m for m in provider.models
+                      if _is_glob(m.id) and fnmatch.fnmatchcase(route.upstream_model.lower(), m.id.lower())), None)
+        matched_glob = model is not None
     if model is None:
         return False
     if model.context_window and route.context_window > int(model.context_window):
@@ -257,7 +298,7 @@ def compatible_route(route: Route, provider: ProviderCfg | None, max_context_win
         return False
     if model.default_effort is not None and route.default_effort != model.default_effort:
         return False
-    if model.display_name is not None and route.display_name != model.display_name:
+    if not matched_glob and model.display_name is not None and route.display_name != model.display_name:
         return False
     if model.input_modalities is not None and route.input_modalities != model.input_modalities:
         return False
@@ -319,14 +360,10 @@ def _discover_provider_detail(p: ProviderCfg) -> tuple[list[Route], bool, str | 
         transient = f"HTTP {status}" if status in TRANSIENT_HTTP and not loopback else None
         return [], False, transient
 
-    if p.models_auto:
-        if served is None:
-            ui.err("models: auto needs a /models endpoint; list the models explicitly")
-            return [], False, None
-        from .config import ModelCfg
-        wanted = [ModelCfg(id=mid) for mid in served if not p.include or any(s in mid for s in p.include)]
-    else:
-        wanted = p.models
+    if p.models_auto and served is None:
+        ui.err("models: auto needs a /models endpoint; list the models explicitly")
+        return [], False, None
+    wanted = _expand_models(p, served)
 
     routes: list[Route] = []
     for m in wanted:

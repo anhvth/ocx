@@ -9,6 +9,9 @@ codex_home: [~/.codex]
 # Router address Codex will talk to.
 listen: 127.0.0.1:11111
 
+# How often the running router re-checks providers and ChatGPT for new models (hours; 0 disables).
+# refresh_interval_hours: 6
+
 # Claude app SSH sessions (optional): the remote calls the gateway itself, so this opens a public,
 # token-protected Cloudflare quick tunnel to the router (needs cloudflared). List jump hosts too.
 # claude_app:
@@ -44,6 +47,11 @@ providers:
     # Anthropic Messages endpoint: makes these models usable from Claude Code and the Claude app too.
     anthropic_url: https://token-plan.maas.qwencloudapi.com/apps/anthropic/v1
     models: auto
+    # Or track specific families with globs and shared metadata (works with `include:` too):
+    # models:
+    #   - qwen4*: {context_window: 300000, input_modalities: [text, image]}
+    #   - glm*: {context_window: 1048576, max_output_tokens: 131072}
+    #   - deepseek*: {context_window: 1048576, max_output_tokens: 393216}
     exclude_regex: '(?i)(embedding|rerank|tts|asr)'
 
   local-vllm:

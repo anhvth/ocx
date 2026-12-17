@@ -43,10 +43,13 @@ on a fresh install, then edit `~/.config/ocx/config.yaml`. Use the
 [example config](examples/config.yaml) for provider URLs, API key files, and
 model filters. If OCX reports an existing config, edit that file instead.
 
-Start OCX on the remote host for a Codex session over SSH. OCX refreshes the
-ChatGPT catalog using the version of `codex` on the router's PATH. Keep Codex
-current to discover new releases that your account can access and your filters
-allow. Reopen Codex if its picker still shows an older list.
+Start OCX on the remote host for a Codex session over SSH. The running router
+re-discovers ChatGPT and provider models every 6 hours by default
+(`refresh_interval_hours` in `config.yaml`, `0` to disable), updating routes and
+Codex/Claude/Pi configs when new releases appear. Use `models: auto` or glob
+patterns (`qwen4*`, `glm*`, `deepseek*`) in `models:` / `include:` to pick up
+newer versions automatically. ChatGPT discovery uses the version of `codex` on
+the router's PATH; reopen Codex if its picker still shows an older list.
 
 Select a model in the Codex picker to set your default. Without an explicit
 `model` in Codex's `config.toml`, Codex selects by catalog priority.

@@ -31,7 +31,8 @@ from aiohttp import web
 from . import __version__, ui
 from .anthropic_adapter import from_messages, to_messages
 from .chat_adapter import from_chat, sse_events, to_chat
-from .config import ANTHROPIC_BASE, DEFAULT_PROVIDER_ID, TOKEN_HEADERS, Config, router_token
+from .config import (ANTHROPIC_BASE, DEFAULT_PROVIDER_ID, DEFAULT_REFRESH_INTERVAL_HOURS,
+                     TOKEN_HEADERS, Config, router_token)
 from .messages_adapter import Translator, fold_system_messages, to_responses
 from .landing import render_landing
 from .updates import latest_version, version_parts
@@ -93,17 +94,24 @@ class Router:
         self._last_saved: float = now
         self._failed_reasons: dict[str, str] = {}
 
+    def refresh_interval(self) -> float:
+        if HEALTH_INTERVAL is not None:
+            return float(HEALTH_INTERVAL)
+        return getattr(self.cfg, "refresh_interval_hours", DEFAULT_REFRESH_INTERVAL_HOURS) * 3600
+
     async def on_startup(self, _app: web.Application) -> None:
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=900)
         self.direct = aiohttp.ClientSession(trust_env=False, timeout=timeout, auto_decompress=True)
         self.proxied = aiohttp.ClientSession(trust_env=True, timeout=timeout, auto_decompress=True)
         self.update_monitor = asyncio.create_task(self.watch_updates())
-        if (self.cfg.providers or self.cfg.openai_enabled) and HEALTH_INTERVAL > 0:
+        if (self.cfg.providers or self.cfg.openai_enabled) and self.refresh_interval() > 0:
             self.monitor = asyncio.create_task(self.watch_providers())
 
     async def on_cleanup(self, _app: web.Application) -> None:
         if getattr(self, "monitor", None):
             self.monitor.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.monitor
         if self.update_monitor:
             self.update_monitor.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -130,7 +138,7 @@ class Router:
         next Codex session or Desktop relaunch; requests to a dropped model fail fast meanwhile.
         """
         while True:
-            await asyncio.sleep(HEALTH_INTERVAL)
+            await asyncio.sleep(self.refresh_interval())
             try:
                 d, out = await asyncio.to_thread(_quiet_discover, self.cfg)
             except Exception as e:  # never let the monitor kill the router
@@ -146,10 +154,11 @@ class Router:
                 if name in live_providers:
                     _log(f"✓ {name}: /models reachable again")
             existing_providers = {r.provider for r in self.routes.values()}
-            eligible = {name for name in transient if now - self._last_ok.get(name, -1e9) <= ROUTE_GRACE_SECONDS}
+            grace = refresh_grace_seconds(self.cfg)
+            eligible = {name for name in transient if now - self._last_ok.get(name, -1e9) <= grace}
             expired = (set(transient) - eligible) & existing_providers
             kept_providers = reconcile_transient_routes(
-                self.cfg, d, list(self.routes.values()), eligible, now=now, grace_seconds=ROUTE_GRACE_SECONDS)
+                self.cfg, d, list(self.routes.values()), eligible, now=now, grace_seconds=grace)
             logged_warnings = False
             for name in sorted(kept_providers):
                 reason = transient[name]
@@ -163,7 +172,7 @@ class Router:
                     self._failed_reasons[name] = reason
             for name in sorted(expired):
                 self._failed_reasons.pop(name, None)
-                _log(f"⚠ {name}: /models failed for >{ROUTE_GRACE_SECONDS}s ({transient[name]}); dropping cached routes")
+                _log(f"⚠ {name}: /models failed for >{int(grace)}s ({transient[name]}); dropping cached routes")
             new = {r.slug: r for r in d.routes}
             from .codex_setup import CATALOG, build_catalog, write_catalog
             catalog = build_catalog(d)
@@ -189,14 +198,16 @@ class Router:
             for slug in sorted(old_gpt - new_gpt):
                 _log(f"⚠ {slug} removed from the Codex model list")
             for slug in sorted(set(self.routes) - set(new)):
-                _log(f"⚠ {slug} is no longer reachable; removed from the Codex model list")
+                _log(f"⚠ {slug} is no longer reachable; removed from the model list")
             for slug in sorted(set(new) - set(self.routes)):
-                _log(f"✓ {slug} is reachable again; added to the Codex model list")
+                _log(f"✓ {slug} added to the model list")
             if not logged_warnings:
                 for line in out.splitlines():
                     if "⚠" in line or "✗" in line:
                         _log(line.strip())
+            from .claude_setup import apply_claude_config
             from .discovery import save_routes
+            from .pi_setup import apply_pi_config
             try:
                 save_routes(d.routes)
                 self._last_saved = now
@@ -204,12 +215,12 @@ class Router:
             except Exception as e:
                 _log(f"route/catalog publication failed: {e!r}")
                 continue
-            from .pi_setup import apply_pi_config
-            try:
-                await asyncio.to_thread(apply_pi_config, self.cfg, d)
-            except Exception as e:
-                _log(f"Pi model sync failed: {e!r}")
             self.routes = new
+            for label, fn in (("Claude", apply_claude_config), ("Pi", apply_pi_config)):
+                try:
+                    await asyncio.to_thread(fn, self.cfg, d)
+                except Exception as e:
+                    _log(f"{label} model sync failed: {e!r}")
 
     def session(self, url: str) -> aiohttp.ClientSession:
         assert self.direct and self.proxied
@@ -682,8 +693,15 @@ class Router:
         return response_text(await self.post_json(f"{base_url or route.base_url}/responses", headers, cb, route.slug))
 
 
-HEALTH_INTERVAL = int(os.environ.get("OCX_HEALTH_INTERVAL") or os.environ.get("OPENCODEX_DESKTOP_HEALTH_INTERVAL", "60"))
+_ENV_HEALTH_INTERVAL = os.environ.get("OCX_HEALTH_INTERVAL") or os.environ.get("OPENCODEX_DESKTOP_HEALTH_INTERVAL")
+HEALTH_INTERVAL: float | None = float(_ENV_HEALTH_INTERVAL) if _ENV_HEALTH_INTERVAL is not None else None
 ROUTE_GRACE_SECONDS = int(os.environ.get("OCX_ROUTE_GRACE_SECONDS", str(15 * 60)))
+
+
+def refresh_grace_seconds(cfg: Config) -> float:
+    """Transient route grace window: ROUTE_GRACE_SECONDS plus one refresh interval."""
+    interval = float(HEALTH_INTERVAL) if HEALTH_INTERVAL is not None else getattr(cfg, "refresh_interval_hours", 0.0) * 3600
+    return ROUTE_GRACE_SECONDS + max(0.0, interval)
 
 
 def _quiet_discover(cfg: Config):
@@ -716,6 +734,8 @@ def build_app(cfg: Config, router: Router | None = None) -> web.Application:
 def serve(cfg: Config) -> None:
     router = Router(cfg)
     app = build_app(cfg, router)
+    interval = cfg.refresh_interval_hours if HEALTH_INTERVAL is None else HEALTH_INTERVAL / 3600
+    refresh = f"; refresh every {interval:g}h" if interval > 0 else "; auto-refresh disabled"
     _log(f"ocx {__version__} listening on {cfg.listen_host}:{cfg.listen_port}; "
-         f"{len(router.routes)} routed models; codex home {cfg.codex_home}")
+         f"{len(router.routes)} routed models; codex home {cfg.codex_home}{refresh}")
     web.run_app(app, host=cfg.listen_host, port=cfg.listen_port, print=None, access_log=None)
