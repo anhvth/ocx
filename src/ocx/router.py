@@ -19,6 +19,7 @@ import hmac
 import io
 import json
 import os
+import re
 import time
 import uuid
 from collections import deque
@@ -45,6 +46,8 @@ CLAUDE_MODELS = [("claude-opus-5-5", "Claude Opus 5.5"), ("claude-sonnet-5-5", "
                  ("claude-haiku-5-5", "Claude Haiku 5.5"), ("claude-fable-5-1", "Claude Fable 5.1")]
 HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "accept-encoding",
        "proxy-connection", "proxy-authorization", "upgrade", "te", "trailer", "content-encoding"}
+# Provider snapshots end in a date, e.g. `deepseek-v4.1-flash-1214` (2026-12-14).
+SNAPSHOT_ID = re.compile(r"^(?P<base>.+?)-(?P<date>\d{4})$")
 
 
 def _log(msg: str) -> None:
@@ -331,7 +334,15 @@ class Router:
         (keeps old threads and `-m` habits working after a provider is renamed)."""
         name = slug.split("/", 1)[1]
         hits = [r.slug for r in self.routes.values() if r.upstream_model == name]
-        return hits[0] if len(hits) == 1 else None
+        if len(hits) == 1:
+            return hits[0]
+        if hits:
+            return None
+        # An undated name (`deepseek-v4.1-flash`) follows the provider's one dated snapshot
+        # (`deepseek-v4.1-flash-1214`) so threads saved before a pin keep working.
+        snapshots = [r.slug for r in self.routes.values()
+                     if (base := SNAPSHOT_ID.match(r.upstream_model)) and base.group("base") == name]
+        return snapshots[0] if len(snapshots) == 1 else None
 
     # ---------------------------------------------------------------- Claude clients (Anthropic Messages)
     def gpt_models(self) -> list[str]:

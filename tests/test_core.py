@@ -518,6 +518,33 @@ def test_codex_internal_items_become_text():
     assert "worker-1" in inp[1]["content"][0]["text"]
 
 
+def test_resolve_alias_for_renamed_provider_and_pinned_snapshot(tmp_path, monkeypatch):
+    from ocx import router as router_mod
+    monkeypatch.setattr(router_mod, "load_routes", lambda: [])
+    monkeypatch.setattr(router_mod, "router_token", lambda: "router-test")
+    cfg = config.Config(path=None, codex_home=tmp_path, listen_host="127.0.0.1", listen_port=0,
+                        provider_id="ocx", openai_enabled=True, openai_include=[], providers=[])
+    router = router_mod.Router(cfg)
+
+    def route(model):
+        return Route(slug=f"alibaba/{model}", provider="alibaba", upstream_model=model,
+                     base_url="http://x/v1", wire="responses", context_window=1_000_000,
+                     context_source="config")
+
+    pinned = route("deepseek-v4.1-flash-1214")
+    router.routes = {pinned.slug: pinned}
+    # An undated slug follows the one dated snapshot, even from an old provider name.
+    assert router.resolve_alias("alibaba/deepseek-v4.1-flash") == "alibaba/deepseek-v4.1-flash-1214"
+    assert router.resolve_alias("qwen-token-plan/deepseek-v4.1-flash") == "alibaba/deepseek-v4.1-flash-1214"
+    assert router.resolve_alias("alibaba/deepseek-v4.1-flash-1214") == "alibaba/deepseek-v4.1-flash-1214"
+    # A different date is a different model; no guessing across snapshots.
+    assert router.resolve_alias("alibaba/deepseek-v4.1-flash-1017") is None
+    assert router.resolve_alias("alibaba/qwen4-max") is None
+    older = route("deepseek-v4.1-flash-1017")
+    router.routes[older.slug] = older
+    assert router.resolve_alias("alibaba/deepseek-v4.1-flash") is None  # ambiguous: two snapshots
+
+
 def test_messages_to_responses_and_back():
     from ocx.messages_adapter import Translator, to_responses
     body = {"model": "gpt-x", "system": [{"type": "text", "text": "be brief"}], "stream": True,
