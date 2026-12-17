@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -56,6 +58,7 @@ class Route:
     default_effort: str = "medium"
     display_name: str | None = None
     input_modalities: list[str] = field(default_factory=lambda: ["text"])
+    discovered_at: float | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -64,6 +67,8 @@ class Discovery:
     openai_models: list[dict[str, Any]]
     routes: list[Route]
     errors: int = 0
+    # Remote providers whose /models probe failed transiently (provider -> short reason).
+    transient_failures: dict[str, str] = field(default_factory=dict)
 
 
 def _is_loopback(url: str) -> bool:
@@ -206,33 +211,118 @@ def provider_headers(p: ProviderCfg) -> dict[str, str]:
     return h
 
 
-def _discover_provider(p: ProviderCfg) -> tuple[list[Route], bool]:
+TRANSIENT_HTTP = (429, 500, 502, 503, 504)
+
+
+def _fetch_models(p: ProviderCfg, headers: dict[str, str]) -> tuple[int, Any]:
+    """Fetch `/models`, retrying once on a transient 5xx/429 or fast remote disconnect."""
+    url = f"{p.base_url}/models"
+    for attempt in range(2):
+        try:
+            status, data = http_json("GET", url, headers=headers, timeout=10)
+        except TimeoutError:
+            raise
+        except (urllib.error.URLError, OSError) as e:
+            if attempt == 0 and not _is_loopback(p.base_url) and not isinstance(getattr(e, "reason", None), TimeoutError):
+                time.sleep(0.5)
+                continue
+            raise
+        if status in TRANSIENT_HTTP and attempt == 0:
+            time.sleep(0.5)
+            continue
+        return status, data
+    raise AssertionError("unreachable")
+
+
+def compatible_route(route: Route, provider: ProviderCfg | None, max_context_window: int | None = None) -> bool:
+    """Return True only if a cached route still matches the provider's current config and caps."""
+    if provider is None or not provider.enabled or route.base_url != provider.base_url:
+        return False
+    if provider.wire_api is not None and route.wire != provider.wire_api:
+        return False
+    if max_context_window and route.context_window > max_context_window:
+        return False
+    if provider.exclude_regex and provider.exclude_regex.search(route.upstream_model):
+        return False
+    if provider.models_auto:
+        return not provider.include or any(s in route.upstream_model for s in provider.include)
+    model = next((m for m in provider.models if m.id == route.upstream_model), None)
+    if model is None:
+        return False
+    if model.context_window and route.context_window > int(model.context_window):
+        return False
+    if model.max_output_tokens is not None and route.max_output_tokens != model.max_output_tokens:
+        return False
+    if model.reasoning_efforts is not None and route.efforts != model.reasoning_efforts:
+        return False
+    if model.default_effort is not None and route.default_effort != model.default_effort:
+        return False
+    if model.display_name is not None and route.display_name != model.display_name:
+        return False
+    if model.input_modalities is not None and route.input_modalities != model.input_modalities:
+        return False
+    return True
+
+
+def reconcile_transient_routes(cfg: Config, d: Discovery, cached: list[Route],
+                               eligible: set[str] | None = None,
+                               *, now: float | None = None,
+                               grace_seconds: float | None = None) -> set[str]:
+    """Keep compatible, non-expired cached routes for providers with transient /models failures."""
+    providers = {p.name: p for p in cfg.providers}
+    target = set(d.transient_failures) if eligible is None else set(d.transient_failures) & eligible
+    if not target:
+        return set()
+    by_provider: dict[str, list[Route]] = {}
+    for r in d.routes:
+        by_provider.setdefault(r.provider, []).append(r)
+    kept_providers: set[str] = set()
+    max_ctx = getattr(cfg, "max_context_window", None)
+    check_now = time.time() if now is None else now
+    for r in cached:
+        if r.provider not in target or not compatible_route(r, providers.get(r.provider), max_ctx):
+            continue
+        if grace_seconds is not None and r.discovered_at is not None and check_now - r.discovered_at > grace_seconds:
+            continue
+        by_provider.setdefault(r.provider, []).append(r)
+        kept_providers.add(r.provider)
+    if kept_providers:
+        order = [p.name for p in cfg.providers]
+        extra = [name for name in by_provider if name not in order]
+        d.routes = [r for name in (*order, *extra) for r in by_provider.get(name, [])]
+    return kept_providers
+
+
+def _discover_provider_detail(p: ProviderCfg) -> tuple[list[Route], bool, str | None]:
     headers = provider_headers(p)
     ui.head(f"{p.name}  ({p.base_url}, key: {p.api_key_source})")
+    loopback = _is_loopback(p.base_url)
     try:
-        status, data = http_json("GET", f"{p.base_url}/models", headers=headers, timeout=10)
+        status, data = _fetch_models(p, headers)
     except (urllib.error.URLError, OSError, TimeoutError) as e:
-        if _is_loopback(p.base_url):
+        if loopback:
             ui.info(f"not running locally ({p.base_url}); skipped")
-            return [], True
-        ui.warn(f"unreachable ({getattr(e, 'reason', e)}): {p.name} models not listed")
-        return [], False
+            return [], True, None
+        reason = str(getattr(e, "reason", e))
+        ui.warn(f"unreachable ({reason}): {p.name} models not listed")
+        return [], False, f"unreachable ({reason})"
     served: dict[str, dict[str, Any]] | None = None
     if status in (401, 403):
         ui.warn(f"authentication failed (HTTP {status}); check the api key ({p.api_key_source}): {p.name} models not listed")
-        return [], False
+        return [], False, None
     if status == 200 and isinstance(data, dict) and isinstance(data.get("data"), list):
         served = {str(m.get("id")): m for m in data["data"] if m.get("id")}
     elif status == 404:
         ui.warn("provider has no /models endpoint; trusting the configured model list")
     else:
         ui.warn(f"/models returned HTTP {status} ({str(data)[:200]}): {p.name} models not listed")
-        return [], False
+        transient = f"HTTP {status}" if status in TRANSIENT_HTTP and not loopback else None
+        return [], False, transient
 
     if p.models_auto:
         if served is None:
             ui.err("models: auto needs a /models endpoint; list the models explicitly")
-            return [], False
+            return [], False, None
         from .config import ModelCfg
         wanted = [ModelCfg(id=mid) for mid in served if not p.include or any(s in mid for s in p.include)]
     else:
@@ -285,10 +375,15 @@ def _discover_provider(p: ProviderCfg) -> tuple[list[Route], bool]:
             slug=f"{p.name}/{m.id}", provider=p.name, upstream_model=m.id, base_url=p.base_url,
             wire=wire, context_window=ctx, context_source=src, max_output_tokens=max_out,
             efforts=efforts, default_effort=default, display_name=display,
-            input_modalities=modalities or ["text"],
+            input_modalities=modalities or ["text"], discovered_at=time.time(),
         ))
         ui.ok(f"{p.name}/{m.id}  ctx {ui.fmt_tokens(ctx)} ({src})  wire {wire}")
-    return routes, True
+    return routes, True, None
+
+
+def _discover_provider(p: ProviderCfg) -> tuple[list[Route], bool]:
+    routes, ok, _ = _discover_provider_detail(p)
+    return routes, ok
 
 
 def discover(cfg: Config) -> Discovery:
@@ -311,12 +406,16 @@ def discover(cfg: Config) -> Discovery:
             ui.warn("no GPT models available after discovery and configured filters; run `ocx status` for details")
 
     routes: list[Route] = []
+    transient_failures: dict[str, str] = {}
     for p in cfg.providers:
         if not p.enabled:
             continue
-        r, ok = _discover_provider(p)
+        r, ok, transient = _discover_provider_detail(p)
         routes += r
-        errors += 0 if ok else 1
+        if not ok:
+            errors += 1
+        if transient is not None:
+            transient_failures[p.name] = transient
     cap = cfg.max_context_window
     capped = [r.slug for r in routes if cap and r.context_window > cap]
     for r in routes:
@@ -324,13 +423,23 @@ def discover(cfg: Config) -> Discovery:
             r.context_window, r.context_source = cap, f"{r.context_source}, capped"
     if capped:
         ui.info(f"max_context_window {ui.fmt_tokens(cap)}: capped {len(capped)} model(s)")
-    return Discovery(openai=auth, openai_models=openai_models, routes=routes, errors=errors)
+    return Discovery(openai=auth, openai_models=openai_models, routes=routes, errors=errors,
+                     transient_failures=transient_failures)
 
 
 def save_routes(routes: list[Route]) -> Path:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     path = STATE_DIR / "routes.json"
-    path.write_text(json.dumps([asdict(r) for r in routes], indent=2))
+    content = json.dumps([asdict(r) for r in routes], indent=2)
+    fd, tmp_name = tempfile.mkstemp(dir=STATE_DIR, prefix="routes-", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return path
 
 

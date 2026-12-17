@@ -36,7 +36,8 @@ from .landing import render_landing
 from .updates import latest_version, version_parts
 from .usage import fetch_codex_usage
 from .token_usage import TokenUsage
-from .discovery import _is_loopback, load_routes, provider_headers, read_openai_auth
+from .discovery import (_is_loopback, compatible_route, load_routes, provider_headers,
+                        read_openai_auth, reconcile_transient_routes)
 from .transforms import (compact_v1_output, compaction_body, encode_summary, is_compaction_request,
                          response_text, sanitize_request, user_texts)
 
@@ -70,8 +71,10 @@ def _same(a: str | None, b: str | None) -> bool:
 class Router:
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.routes = {r.slug: r for r in load_routes()}
         self.providers = {p.name: p for p in cfg.providers}
+        max_ctx = getattr(cfg, "max_context_window", None)
+        self.routes = {r.slug: r for r in load_routes()
+                       if compatible_route(r, self.providers.get(r.provider), max_ctx)}
         self.token = router_token()
         self.message_usage: deque[dict[str, Any]] = deque(maxlen=100)
         self.message_count = 0
@@ -79,6 +82,13 @@ class Router:
         self.proxied: aiohttp.ClientSession | None = None
         self.update_available: str | None = None
         self.update_monitor: asyncio.Task | None = None
+        now = time.time()
+        self._last_ok: dict[str, float] = {}
+        for r in self.routes.values():
+            ts = r.discovered_at if r.discovered_at is not None else now
+            self._last_ok[r.provider] = max(self._last_ok.get(r.provider, ts), ts)
+        self._last_saved: float = now
+        self._failed_reasons: dict[str, str] = {}
 
     async def on_startup(self, _app: web.Application) -> None:
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=900)
@@ -123,6 +133,34 @@ class Router:
             except Exception as e:  # never let the monitor kill the router
                 _log(f"health check failed: {e!r}")
                 continue
+            now = time.time()
+            transient = d.transient_failures
+            live_providers = {r.provider for r in d.routes}
+            for name in live_providers:
+                self._last_ok[name] = now
+            for name in sorted(set(self._failed_reasons) - set(transient)):
+                self._failed_reasons.pop(name, None)
+                if name in live_providers:
+                    _log(f"✓ {name}: /models reachable again")
+            existing_providers = {r.provider for r in self.routes.values()}
+            eligible = {name for name in transient if now - self._last_ok.get(name, -1e9) <= ROUTE_GRACE_SECONDS}
+            expired = (set(transient) - eligible) & existing_providers
+            kept_providers = reconcile_transient_routes(
+                self.cfg, d, list(self.routes.values()), eligible, now=now, grace_seconds=ROUTE_GRACE_SECONDS)
+            logged_warnings = False
+            for name in sorted(kept_providers):
+                reason = transient[name]
+                if self._failed_reasons.get(name) != reason:
+                    if not logged_warnings:
+                        for line in out.splitlines():
+                            if "⚠" in line or "✗" in line:
+                                _log(line.strip())
+                        logged_warnings = True
+                    _log(f"⚠ {name}: /models check failed ({reason}); keeping existing routes")
+                    self._failed_reasons[name] = reason
+            for name in sorted(expired):
+                self._failed_reasons.pop(name, None)
+                _log(f"⚠ {name}: /models failed for >{ROUTE_GRACE_SECONDS}s ({transient[name]}); dropping cached routes")
             new = {r.slug: r for r in d.routes}
             from .codex_setup import CATALOG, build_catalog, write_catalog
             catalog = build_catalog(d)
@@ -131,6 +169,15 @@ class Router:
             except (OSError, ValueError):
                 previous = {}
             if new == self.routes and catalog == previous:
+                # Refresh in-memory discovered_at on healthy ticks; periodically persist freshness for cmd_start.
+                self.routes = new
+                if live_providers and now - self._last_saved >= ROUTE_GRACE_SECONDS / 2:
+                    from .discovery import save_routes
+                    try:
+                        save_routes(d.routes)
+                        self._last_saved = now
+                    except Exception as e:
+                        _log(f"route freshness sync failed: {e!r}")
                 continue
             old_gpt = {m["slug"] for m in previous.get("models", []) if "/" not in m["slug"]}
             new_gpt = {m["slug"] for m in d.openai_models}
@@ -142,12 +189,18 @@ class Router:
                 _log(f"⚠ {slug} is no longer reachable; removed from the Codex model list")
             for slug in sorted(set(new) - set(self.routes)):
                 _log(f"✓ {slug} is reachable again; added to the Codex model list")
-            for line in out.splitlines():
-                if "⚠" in line or "✗" in line:
-                    _log(line.strip())
+            if not logged_warnings:
+                for line in out.splitlines():
+                    if "⚠" in line or "✗" in line:
+                        _log(line.strip())
             from .discovery import save_routes
-            save_routes(d.routes)
-            write_catalog(catalog)
+            try:
+                save_routes(d.routes)
+                self._last_saved = now
+                write_catalog(catalog)
+            except Exception as e:
+                _log(f"route/catalog publication failed: {e!r}")
+                continue
             from .pi_setup import apply_pi_config
             try:
                 await asyncio.to_thread(apply_pi_config, self.cfg, d)
@@ -539,13 +592,14 @@ class Router:
     async def routed(self, req: web.Request, tail: str, body: dict[str, Any]) -> web.StreamResponse:
         route = self.routes[body["model"]]
         provider = self.providers.get(route.provider)
-        if provider is None:
-            return _error(500, f"ocx: provider {route.provider} missing from config; re-run start")
+        if provider is None or not provider.enabled or route.base_url != provider.base_url:
+            return _error(500, f"ocx: provider {route.provider} missing or changed in config; re-run start")
+        base_url = provider.base_url
         headers = {**provider_headers(provider), "content-type": "application/json"}
 
         if tail.endswith("/compact") or is_compaction_request(body):
             try:
-                summary = await self.summarize(body, route, headers)
+                summary = await self.summarize(body, route, headers, base_url)
             except UpstreamError as e:
                 return _error(e.status, f"{route.slug} compaction failed: {e.message}")
             _log(f"{route.slug} compaction -> {len(summary)} chars")
@@ -558,13 +612,13 @@ class Router:
         b = sanitize_request(body, route)
         if route.wire in ("chat", "anthropic"):
             try:
-                items, usage = await (self.anthropic_call(b, route, headers) if route.wire == "anthropic"
-                                      else self.chat_call(b, route, headers))
+                items, usage = await (self.anthropic_call(b, route, headers, base_url) if route.wire == "anthropic"
+                                      else self.chat_call(b, route, headers, base_url))
             except UpstreamError as e:
                 return _error(e.status, e.message)
             return await self.replay(req, body, route, items, usage)
         data = json.dumps(b).encode()
-        return await self.stream(req, "POST", f"{route.base_url}/responses", headers, data, label=route.slug, model=route.slug)
+        return await self.stream(req, "POST", f"{base_url}/responses", headers, data, label=route.slug, model=route.slug)
 
     async def replay(self, req: web.Request, body: dict[str, Any], route: Any,
                      items: list[dict[str, Any]], usage: dict[str, Any] | None) -> web.StreamResponse:
@@ -598,26 +652,27 @@ class Router:
         finally:
             self.record_usage(capture, status)
 
-    async def chat_call(self, b: dict[str, Any], route: Any, headers: dict[str, str]):
+    async def chat_call(self, b: dict[str, Any], route: Any, headers: dict[str, str], base_url: str | None = None):
         chat, custom = to_chat(b)
-        resp = await self.post_json(f"{route.base_url}/chat/completions", headers, chat, route.slug)
+        resp = await self.post_json(f"{base_url or route.base_url}/chat/completions", headers, chat, route.slug)
         return from_chat(resp, custom)
 
-    async def anthropic_call(self, b: dict[str, Any], route: Any, headers: dict[str, str]):
+    async def anthropic_call(self, b: dict[str, Any], route: Any, headers: dict[str, str], base_url: str | None = None):
         payload, custom = to_messages(b, route)
-        resp = await self.post_json(f"{route.base_url}/messages", headers, payload, route.slug)
+        resp = await self.post_json(f"{base_url or route.base_url}/messages", headers, payload, route.slug)
         return from_messages(resp, custom)
 
-    async def summarize(self, body: dict[str, Any], route: Any, headers: dict[str, str]) -> str:
+    async def summarize(self, body: dict[str, Any], route: Any, headers: dict[str, str], base_url: str | None = None) -> str:
         cb = compaction_body(body, route)
         if route.wire in ("chat", "anthropic"):
-            items, _ = await (self.anthropic_call(cb, route, headers) if route.wire == "anthropic"
-                              else self.chat_call(cb, route, headers))
+            items, _ = await (self.anthropic_call(cb, route, headers, base_url) if route.wire == "anthropic"
+                              else self.chat_call(cb, route, headers, base_url))
             return "\n".join(c.get("text", "") for i in items if i["type"] == "message" for c in i["content"])
-        return response_text(await self.post_json(f"{route.base_url}/responses", headers, cb, route.slug))
+        return response_text(await self.post_json(f"{base_url or route.base_url}/responses", headers, cb, route.slug))
 
 
 HEALTH_INTERVAL = int(os.environ.get("OCX_HEALTH_INTERVAL") or os.environ.get("OPENCODEX_DESKTOP_HEALTH_INTERVAL", "60"))
+ROUTE_GRACE_SECONDS = int(os.environ.get("OCX_ROUTE_GRACE_SECONDS", str(15 * 60)))
 
 
 def _quiet_discover(cfg: Config):
@@ -634,8 +689,8 @@ class UpstreamError(Exception):
         self.status, self.message = status, message
 
 
-def build_app(cfg: Config) -> web.Application:
-    router = Router(cfg)
+def build_app(cfg: Config, router: Router | None = None) -> web.Application:
+    router = router or Router(cfg)
     app = web.Application(client_max_size=256 * 1024 * 1024)
     app.on_startup.append(router.on_startup)
     app.on_cleanup.append(router.on_cleanup)
@@ -648,7 +703,8 @@ def build_app(cfg: Config) -> web.Application:
 
 
 def serve(cfg: Config) -> None:
-    app = build_app(cfg)
+    router = Router(cfg)
+    app = build_app(cfg, router)
     _log(f"ocx {__version__} listening on {cfg.listen_host}:{cfg.listen_port}; "
-         f"{len(load_routes())} routed models; codex home {cfg.codex_home}")
+         f"{len(router.routes)} routed models; codex home {cfg.codex_home}")
     web.run_app(app, host=cfg.listen_host, port=cfg.listen_port, print=None, access_log=None)

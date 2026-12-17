@@ -181,7 +181,8 @@ def _restart_stale_codex(cfg: Config, changed_file: Path) -> None:
 def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
     from .claude_setup import apply_claude_config
     from .codex_setup import apply_codex_config, build_catalog, write_catalog
-    from .discovery import discover, save_routes
+    from .discovery import discover, load_routes, reconcile_transient_routes, save_routes
+    from .router import ROUTE_GRACE_SECONDS
 
     ui.head(f"ocx {__version__}")
     ui.info(f"config: {cfg.path or f'(none; {DEFAULT_CONFIG} not found -> ChatGPT models only; run `ocx init`)'}")
@@ -191,15 +192,25 @@ def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
         return 1
 
     d = discover(cfg)
+    if h and d.transient_failures:
+        # Preserve non-expired compatible routes the live router is already serving during a transient 5xx blip.
+        live_providers = {s.split("/", 1)[0] for s in (h.get("routes") or []) if isinstance(s, str) and "/" in s}
+        kept = reconcile_transient_routes(cfg, d, load_routes(), live_providers, grace_seconds=ROUTE_GRACE_SECONDS)
+        if kept:
+            d.errors = max(0, d.errors - len(kept))
+            for name in sorted(kept):
+                ui.warn(f"{name}: /models check failed ({d.transient_failures[name]}); keeping cached routes")
     if not d.openai_models and not d.routes:
         ui.err("no usable models at all (not logged in to Codex and no reachable provider); nothing to do")
         return 1
 
-    ui.head("Codex")
-    save_routes(d.routes)
-    catalog = write_catalog(build_catalog(d))
-    ui.ok(f"model catalog: {catalog} ({len(d.openai_models)} ChatGPT + {len(d.routes)} custom)")
+    catalog_data = build_catalog(d)
     if getattr(args, "cmd", None) == "swap":
+        ui.head("Codex")
+        if not h:
+            save_routes(d.routes)
+        catalog = write_catalog(catalog_data)
+        ui.ok(f"model catalog: {catalog} ({len(d.openai_models)} ChatGPT + {len(d.routes)} custom)")
         if not h:
             try:
                 _spawn_router(cfg)
@@ -209,6 +220,12 @@ def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
         apply_codex_config(cfg, d, catalog)
         ui.ok(f"Codex now uses {cfg.provider_id}")
         return 0
+
+    # Apply client configs while the previous router is still running so a malformed config file
+    # cannot leave clients without a router; then stop the old router and write the final snapshot.
+    ui.head("Codex")
+    catalog = write_catalog(catalog_data)
+    ui.ok(f"model catalog: {catalog} ({len(d.openai_models)} ChatGPT + {len(d.routes)} custom)")
     apply_codex_config(cfg, d, catalog)
 
     ui.head("Claude")
@@ -221,6 +238,8 @@ def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
     ui.head("Router")
     if _stop_router(cfg, quiet=True):
         ui.info("stopped the previous router")
+    save_routes(d.routes)
+    catalog = write_catalog(catalog_data)
     try:
         pid = _spawn_router(cfg)
     except RuntimeError as e:
@@ -318,11 +337,12 @@ def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
         if missing := included - excluded - listed:
             ui.warn("GPT available but missing from catalog: " + ", ".join(sorted(missing))
                     + " (run `ocx start`)")
-    from .discovery import _is_loopback, http_json, provider_headers
+    from .discovery import TRANSIENT_HTTP, _is_loopback, http_json, provider_headers
     routes = load_routes()
     for p in cfg.providers:
         if not p.enabled:
             continue
+        code: int | None = None
         try:
             code, _ = http_json("GET", f"{p.base_url}/models", headers=provider_headers(p), timeout=5)
             up = code == 200
@@ -330,13 +350,17 @@ def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
         except OSError as e:
             up, why = False, str(getattr(e, "reason", e))
         mine = [r for r in routes if r.provider == p.name]
+        transient = not _is_loopback(p.base_url) and (code is None or code in TRANSIENT_HTTP)
         if up:
             ui.ok(f"{p.name}: reachable, {len(mine)} model(s) listed in Codex")
         elif _is_loopback(p.base_url) and not mine:
             ui.info(f"{p.name}: not running locally ({p.base_url})")
+        elif mine and transient:
+            ui.warn(f"{p.name}: NOT reachable ({why}); keeping {len(mine)} cached model(s) briefly until /models recovers")
+        elif mine:
+            ui.warn(f"{p.name}: NOT reachable ({why}); {len(mine)} model(s) still cached (the router drops them within a minute)")
         else:
-            ui.warn(f"{p.name}: NOT reachable ({why}); its models are not listed"
-                    + (" (the router drops them within a minute)" if mine else ""))
+            ui.warn(f"{p.name}: NOT reachable ({why}); its models are not listed")
         for r in mine:
             ui.info(f"{r.slug:50s} ctx {ui.fmt_tokens(r.context_window):>5s} ({r.context_source}) wire {r.wire}")
     return 0

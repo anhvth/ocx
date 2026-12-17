@@ -143,3 +143,422 @@ def test_monitor_syncs_gpt_changes_without_route_changes(tmp_path, monkeypatch):
         asyncio.run(router.Router(model_config(tmp_path)).watch_providers())
     assert synced == rounds  # The unchanged fourth round must not rewrite Pi settings.
     assert json.loads(catalog_path.read_text())["models"] == rounds[-1]
+
+
+def test_discover_provider_retries_once_on_transient_models_failure(monkeypatch):
+    monkeypatch.setattr(discovery.time, "sleep", lambda _: None)
+    monkeypatch.setattr(discovery, "_detect_wire", lambda *a: "responses")
+    remote = config.ProviderCfg(name="alibaba", base_url="https://remote.example/v1",
+                                models=[config.ModelCfg(id="deepseek-v4.1-flash-1214", context_window=128_000)])
+    calls = 0
+
+    def flaky_503(*a, **k):
+        nonlocal calls
+        calls += 1
+        return (503, "upstream connect error") if calls == 1 else (200, {"data": [{"id": "deepseek-v4.1-flash-1214"}]})
+
+    monkeypatch.setattr(discovery, "http_json", flaky_503)
+    routes, ok = discovery._discover_provider(remote)
+    assert ok and calls == 2 and [r.slug for r in routes] == ["alibaba/deepseek-v4.1-flash-1214"]
+
+    # Non-loopback connection reset also retries once.
+    calls = 0
+
+    def flaky_reset(*a, **k):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionResetError("connection reset")
+        return 200, {"data": [{"id": "deepseek-v4.1-flash-1214"}]}
+
+    monkeypatch.setattr(discovery, "http_json", flaky_reset)
+    routes, ok = discovery._discover_provider(remote)
+    assert ok and calls == 2 and [r.slug for r in routes] == ["alibaba/deepseek-v4.1-flash-1214"]
+
+    # Auth failures, timeouts, and offline loopback servers do not retry.
+    for provider, effect, expected_ok in [
+        (remote, lambda *a, **k: (401, "unauthorized"), False),
+        (remote, lambda *a, **k: (_ for _ in ()).throw(TimeoutError("timed out")), False),
+        (config.ProviderCfg(name="local-vllm", base_url="http://127.0.0.1:7788/v1"),
+         lambda *a, **k: (_ for _ in ()).throw(urllib.error.URLError("connection refused")), True),
+    ]:
+        calls = 0
+
+        def run(*a, **k):
+            nonlocal calls
+            calls += 1
+            return effect(*a, **k)
+
+        monkeypatch.setattr(discovery, "http_json", run)
+        routes, ok = discovery._discover_provider(provider)
+        assert routes == [] and ok is expected_ok and calls == 1
+
+
+def test_discover_classifies_transient_vs_permanent_and_loopback_failures(tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery.time, "sleep", lambda _: None)
+    cfg = config.Config(
+        path=None, codex_home=tmp_path, listen_host="127.0.0.1", listen_port=0,
+        provider_id="ocx", openai_enabled=False, openai_include=[],
+        providers=[
+            config.ProviderCfg(name="remote-503", base_url="https://r503.example/v1", models_auto=True),
+            config.ProviderCfg(name="remote-401", base_url="https://r401.example/v1", models_auto=True),
+            config.ProviderCfg(name="remote-auto-404", base_url="https://r404.example/v1", models_auto=True),
+            config.ProviderCfg(name="remote-bad-json", base_url="https://rbad.example/v1", models_auto=True),
+            config.ProviderCfg(name="local-503", base_url="http://127.0.0.1:7788/v1", models_auto=True),
+            config.ProviderCfg(name="local-down", base_url="http://127.0.0.1:7789/v1", models_auto=True),
+        ],
+    )
+
+    def fetch(method, url, **k):
+        if "r503" in url:
+            return 503, "upstream connect error"
+        if "r401" in url:
+            return 401, "unauthorized"
+        if "r404" in url:
+            return 404, "not found"
+        if "rbad" in url:
+            return 200, {"data": None}
+        if "7788" in url:
+            return 503, "warming up"
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(discovery, "http_json", fetch)
+    result = discovery.discover(cfg)
+    assert result.routes == []
+    assert result.errors == 5
+    # Only remote transient failures are eligible for route retention.
+    assert result.transient_failures == {"remote-503": "HTTP 503"}
+
+
+def test_cached_route_validation_rejects_endpoint_and_config_drift(tmp_path, monkeypatch):
+    from aiohttp.test_utils import make_mocked_request
+
+    stale = discovery.Route(slug="alibaba/deepseek-v4.1-flash-1214", provider="alibaba",
+                            upstream_model="deepseek-v4.1-flash-1214",
+                            base_url="https://old.example/v1", wire="responses",
+                            context_window=128_000, context_source="config")
+    # Same provider name, new endpoint + new credential: stale cached route must never load or be sent new key.
+    rotated = config.ProviderCfg(name="alibaba", base_url="https://new.example/v1", api_key="new-secret",
+                                 models=[config.ModelCfg(id="deepseek-v4.1-flash-1214")])
+    cfg = config.Config(path=None, codex_home=tmp_path, listen_host="127.0.0.1", listen_port=0,
+                        provider_id="ocx", openai_enabled=False, openai_include=[], providers=[rotated])
+    monkeypatch.setattr(router, "load_routes", lambda: [stale])
+    monkeypatch.setattr(router, "router_token", lambda: "test")
+    instance = router.Router(cfg)
+    assert instance.routes == {}
+
+    # Even if a mismatched route were injected in memory, routed() refuses to send credentials to the old URL.
+    instance.routes[stale.slug] = stale
+    req = make_mocked_request("POST", "/v1/responses")
+    resp = asyncio.run(instance.routed(req, "v1/responses", {"model": stale.slug, "input": "hi"}))
+    assert resp.status == 500
+
+    # Other config drift: disabled, wire_api mismatch, lowered context cap, removed effort, include, explicit list.
+    matching = discovery.Route(slug="alibaba/m1", provider="alibaba", upstream_model="m1",
+                               base_url="https://new.example/v1", wire="responses",
+                               context_window=128_000, context_source="config",
+                               efforts=["low", "medium", "high"], default_effort="medium")
+    assert discovery.compatible_route(matching, config.ProviderCfg(
+        name="alibaba", base_url="https://new.example/v1", models_auto=True))
+    assert not discovery.compatible_route(matching, config.ProviderCfg(
+        name="alibaba", base_url="https://new.example/v1", models_auto=True, enabled=False))
+    assert not discovery.compatible_route(matching, config.ProviderCfg(
+        name="alibaba", base_url="https://new.example/v1", models_auto=True, wire_api="chat"))
+    assert not discovery.compatible_route(matching, config.ProviderCfg(
+        name="alibaba", base_url="https://new.example/v1", models_auto=True), max_context_window=64_000)
+    assert not discovery.compatible_route(matching, config.ProviderCfg(
+        name="alibaba", base_url="https://new.example/v1", models_auto=True, include=["m2"]))
+    assert not discovery.compatible_route(matching, config.ProviderCfg(
+        name="alibaba", base_url="https://new.example/v1", models=[config.ModelCfg(id="m2")]))
+    assert not discovery.compatible_route(matching, config.ProviderCfg(
+        name="alibaba", base_url="https://new.example/v1",
+        models=[config.ModelCfg(id="m1", reasoning_efforts=["low", "high"])]))
+    assert not discovery.compatible_route(matching, config.ProviderCfg(
+        name="alibaba", base_url="https://new.example/v1",
+        models=[config.ModelCfg(id="m1", context_window=64_000)]))
+
+
+def test_monitor_keeps_transient_routes_with_grace_and_drops_on_auth_or_expiry(tmp_path, monkeypatch):
+    def route(provider, model, base_url):
+        return discovery.Route(slug=f"{provider}/{model}", provider=provider, upstream_model=model,
+                               base_url=base_url, wire="responses",
+                               context_window=128_000, context_source="config")
+
+    alibaba = route("alibaba", "deepseek-v4.1-flash-1214", "https://alibaba.example/v1")
+    local = route("local-vllm", "local-model", "http://127.0.0.1:7788/v1")
+    cfg = config.Config(
+        path=None, codex_home=tmp_path, listen_host="127.0.0.1", listen_port=0,
+        provider_id="ocx", openai_enabled=False, openai_include=[],
+        providers=[
+            config.ProviderCfg(name="alibaba", base_url="https://alibaba.example/v1", models_auto=True),
+            config.ProviderCfg(name="local-vllm", base_url="http://127.0.0.1:7788/v1", models_auto=True),
+        ],
+    )
+    monkeypatch.setattr(router, "load_routes", lambda: [alibaba, local])
+    monkeypatch.setattr(router, "router_token", lambda: "test")
+    monkeypatch.setattr(router, "ROUTE_GRACE_SECONDS", 600)
+    catalog_path = tmp_path / "catalog.json"
+    monkeypatch.setattr(codex_setup, "CATALOG", catalog_path)
+    monkeypatch.setattr(codex_setup, "STATE_DIR", tmp_path)
+    codex_setup.write_catalog(codex_setup.build_catalog(
+        discovery.Discovery(discovery.OpenAIAuth("none"), [], [alibaba, local])))
+
+    saved, synced, logs = [], [], []
+    monkeypatch.setattr(discovery, "save_routes", lambda routes: saved.append([r.slug for r in routes]))
+    monkeypatch.setattr(pi_setup, "apply_pi_config", lambda c, d: synced.append([r.slug for r in d.routes]))
+    monkeypatch.setattr(router, "_log", logs.append)
+
+    clock = [1000.0]
+    monkeypatch.setattr(router.time, "time", lambda: clock[0])
+    monkeypatch.setattr(discovery.time, "time", lambda: clock[0])
+
+    rounds = [
+        # 1. alibaba 503 -> routes kept in original order, no file churn.
+        (1060.0, discovery.Discovery(discovery.OpenAIAuth("none"), [], [local], errors=1,
+                                     transient_failures={"alibaba": "HTTP 503"}),
+         "⚠ /models returned HTTP 503: alibaba models not listed\n"),
+        # 2. alibaba still 503 -> still kept, no duplicate warning spam.
+        (1120.0, discovery.Discovery(discovery.OpenAIAuth("none"), [], [local], errors=1,
+                                     transient_failures={"alibaba": "HTTP 503"}),
+         "⚠ /models returned HTTP 503: alibaba models not listed\n"),
+        # 3. alibaba recovers with same models -> recovery logged, still no file churn.
+        (1180.0, discovery.Discovery(discovery.OpenAIAuth("none"), [], [alibaba, local]), ""),
+        # 4. local-vllm stops (not transient) -> local-vllm dropped, alibaba stays.
+        (1240.0, discovery.Discovery(discovery.OpenAIAuth("none"), [], [alibaba]), ""),
+        # 5. alibaba 503 then 401 -> 503 kept, 401 immediately drops routes AND logs auth warning.
+        (1300.0, discovery.Discovery(discovery.OpenAIAuth("none"), [], [], errors=1,
+                                     transient_failures={"alibaba": "HTTP 503"}),
+         "⚠ /models returned HTTP 503: alibaba models not listed\n"),
+        (1360.0, discovery.Discovery(discovery.OpenAIAuth("none"), [], [], errors=1,
+                                     transient_failures={}),
+         "⚠ authentication failed (HTTP 401): alibaba models not listed\n"),
+    ]
+    results = iter(rounds)
+
+    def fake_discover(_cfg):
+        ts, d, out = next(results)
+        clock[0] = ts
+        return d, out
+
+    monkeypatch.setattr(router, "_quiet_discover", fake_discover)
+    ticks = 0
+
+    async def tick(_):
+        nonlocal ticks
+        ticks += 1
+        if ticks > len(rounds):
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(router.asyncio, "sleep", tick)
+    instance = router.Router(cfg)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(instance.watch_providers())
+
+    assert instance.routes == {}
+    assert saved == [[alibaba.slug], []]
+    assert synced == [[alibaba.slug], []]
+    assert any("alibaba: /models reachable again" in line for line in logs)
+    assert any("authentication failed (HTTP 401)" in line for line in logs)
+    assert sum("keeping existing routes" in line for line in logs) == 2  # round 1 and round 5 only
+
+    # Separate check: grace expiry drops routes after ROUTE_GRACE_SECONDS, even across a restart.
+    clock[0] = 2000.0
+    logs.clear()
+    saved.clear()
+    aged = route("alibaba", "deepseek-v4.1-flash-1214", "https://alibaba.example/v1")
+    aged.discovered_at = 2000.0
+    monkeypatch.setattr(router, "load_routes", lambda: [aged])
+    codex_setup.write_catalog(codex_setup.build_catalog(
+        discovery.Discovery(discovery.OpenAIAuth("none"), [], [aged])))
+    # Simulate a manual restart at t=2500s during the same outage: discovered_at must stay 2000.0, not reset.
+    clock[0] = 2500.0
+    expiring = router.Router(cfg)
+    assert expiring._last_ok["alibaba"] == 2000.0
+    expiry_rounds = iter([
+        (2650.0, discovery.Discovery(discovery.OpenAIAuth("none"), [], [], errors=1,
+                                     transient_failures={"alibaba": "HTTP 503"}),
+         "⚠ /models returned HTTP 503: alibaba models not listed\n"),
+    ])
+
+    def fake_expiry_discover(_cfg):
+        ts, d, out = next(expiry_rounds)
+        clock[0] = ts
+        return d, out
+
+    monkeypatch.setattr(router, "_quiet_discover", fake_expiry_discover)
+    ticks = 0
+
+    async def tick_once(_):
+        nonlocal ticks
+        ticks += 1
+        if ticks > 1:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(router.asyncio, "sleep", tick_once)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(expiring.watch_providers())
+    assert expiring.routes == {}
+    assert saved == [[]]
+    assert any("dropping cached routes" in line for line in logs)
+
+
+def test_cmd_start_stops_previous_router_before_writing_and_reconciles_live_refresh(tmp_path, monkeypatch):
+    import argparse
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from ocx import claude_setup, cli
+
+    now = time.time()
+    alibaba = discovery.Route(slug="alibaba/deepseek-v4.1-flash-1214", provider="alibaba",
+                              upstream_model="deepseek-v4.1-flash-1214",
+                              base_url="https://alibaba.example/v1", wire="responses",
+                              context_window=128_000, context_source="config", discovered_at=now)
+    cfg = config.Config(
+        path=None, codex_home=tmp_path, listen_host="127.0.0.1", listen_port=0,
+        provider_id="ocx", openai_enabled=True, openai_include=[],
+        providers=[config.ProviderCfg(name="alibaba", base_url="https://alibaba.example/v1", models_auto=True)],
+    )
+    events = []
+    monkeypatch.setattr(codex_setup, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(codex_setup, "CATALOG", tmp_path / "catalog.json")
+    monkeypatch.setattr(discovery, "STATE_DIR", tmp_path)
+    discovery.save_routes([alibaba])
+    monkeypatch.setattr(cli, "_health", lambda c: {"service": "ocx", "pid": 42, "routes": [alibaba.slug]})
+    monkeypatch.setattr(discovery, "discover", lambda c: discovery.Discovery(
+        discovery.OpenAIAuth("chatgpt"), [{"slug": "gpt-6.2-sol"}], [],
+        errors=1, transient_failures={"alibaba": "HTTP 503"}))
+    monkeypatch.setattr(cli, "_stop_router", lambda c, quiet=False: events.append("stop") or True)
+    monkeypatch.setattr(cli, "_spawn_router", lambda c: events.append("spawn") or 99)
+    monkeypatch.setattr(cli, "_restart_stale_codex", lambda *a: None)
+    monkeypatch.setattr(claude_setup, "apply_claude_config", lambda *a: events.append("claude"))
+    monkeypatch.setattr(pi_setup, "apply_pi_config", lambda *a: events.append("pi"))
+    orig_save = discovery.save_routes
+
+    def tracked_save(routes):
+        events.append(("save_routes", [r.slug for r in routes]))
+        return orig_save(routes)
+
+    monkeypatch.setattr(discovery, "save_routes", tracked_save)
+    assert cli.cmd_start(cfg, argparse.Namespace(cmd="start")) == 0
+    # Client configs run first; then stop previous router -> save final routes -> spawn new router.
+    assert events.index("claude") < events.index("stop")
+    assert events.index("pi") < events.index("stop")
+    assert events.index("stop") < events.index(("save_routes", [alibaba.slug])) < events.index("spawn")
+
+    # A malformed Codex config raises BEFORE stopping the running router.
+    events.clear()
+    (tmp_path / "config.toml").write_text("not = [valid toml")
+    with pytest.raises(Exception):
+        cli.cmd_start(cfg, argparse.Namespace(cmd="start"))
+    assert "stop" not in events
+    (tmp_path / "config.toml").unlink()
+
+    # Expired cached route is NOT kept on Refresh.
+    events.clear()
+    expired = discovery.Route(**{**alibaba.__dict__, "discovered_at": now - router.ROUTE_GRACE_SECONDS - 60})
+    orig_save([expired])
+    assert cli.cmd_start(cfg, argparse.Namespace(cmd="start")) == 0
+    assert ("save_routes", []) in events
+
+    # Cold start (router not running) must NOT retain routes from an older routes.json.
+    events.clear()
+    orig_save([alibaba])
+    monkeypatch.setattr(cli, "_health", lambda c: None)
+    assert cli.cmd_start(cfg, argparse.Namespace(cmd="start")) == 0
+    assert ("save_routes", []) in events
+
+    # Concurrent save_routes calls use unique temp files and never collide.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda _: orig_save([alibaba]), range(32)))
+    assert [r.slug for r in discovery.load_routes()] == [alibaba.slug]
+
+
+def test_healthy_ticks_do_not_churn_pi_and_refresh_discovered_at_for_grace(tmp_path, monkeypatch):
+    def fresh_route(provider, model, base_url, ts):
+        return discovery.Route(slug=f"{provider}/{model}", provider=provider, upstream_model=model,
+                               base_url=base_url, wire="responses", context_window=128_000,
+                               context_source="config", discovered_at=ts)
+
+    cfg = config.Config(
+        path=None, codex_home=tmp_path, listen_host="127.0.0.1", listen_port=0,
+        provider_id="ocx", openai_enabled=False, openai_include=[],
+        providers=[
+            config.ProviderCfg(name="alibaba", base_url="https://alibaba.example/v1", models_auto=True),
+            config.ProviderCfg(name="other", base_url="https://other.example/v1", models_auto=True),
+        ],
+    )
+    clock = [1000.0]
+    monkeypatch.setattr(router.time, "time", lambda: clock[0])
+    monkeypatch.setattr(discovery.time, "time", lambda: clock[0])
+    monkeypatch.setattr(router, "router_token", lambda: "test")
+    monkeypatch.setattr(router, "ROUTE_GRACE_SECONDS", 600)
+    monkeypatch.setattr(codex_setup, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(codex_setup, "CATALOG", tmp_path / "catalog.json")
+    monkeypatch.setattr(discovery, "STATE_DIR", tmp_path)
+
+    initial_a = fresh_route("alibaba", "m1", "https://alibaba.example/v1", 1000.0)
+    initial_b = fresh_route("other", "m2", "https://other.example/v1", 1000.0)
+    discovery.save_routes([initial_a, initial_b])
+    codex_setup.write_catalog(codex_setup.build_catalog(
+        discovery.Discovery(discovery.OpenAIAuth("none"), [], [initial_a, initial_b])))
+
+    synced, logs = [], []
+    monkeypatch.setattr(pi_setup, "apply_pi_config", lambda c, d: synced.append(len(d.routes)))
+    monkeypatch.setattr(router, "_log", logs.append)
+
+    rounds = [
+        # 1. t=1060: both healthy with fresh timestamps; other enters 503.
+        (1060.0, lambda ts: (discovery.Discovery(
+            discovery.OpenAIAuth("none"), [], [fresh_route("alibaba", "m1", "https://alibaba.example/v1", ts)],
+            errors=1, transient_failures={"other": "HTTP 503"}),
+            "⚠ /models returned HTTP 503: other models not listed\n")),
+        # 2. t=1120: alibaba healthy with newer ts, other still 503 -> zero Pi churn, zero duplicate warnings.
+        (1120.0, lambda ts: (discovery.Discovery(
+            discovery.OpenAIAuth("none"), [], [fresh_route("alibaba", "m1", "https://alibaba.example/v1", ts)],
+            errors=1, transient_failures={"other": "HTTP 503"}),
+            "⚠ /models returned HTTP 503: other models not listed\n")),
+        # 3. t=1500: both healthy after > ROUTE_GRACE_SECONDS/2 -> routes.json silently refreshed, still zero Pi churn.
+        (1500.0, lambda ts: (discovery.Discovery(
+            discovery.OpenAIAuth("none"), [], [
+                fresh_route("alibaba", "m1", "https://alibaba.example/v1", ts),
+                fresh_route("other", "m2", "https://other.example/v1", ts),
+            ]), "")),
+        # 4. t=1700 (> 1000 + 600 grace from startup): alibaba hits a fresh 503 -> MUST still be retained!
+        (1700.0, lambda ts: (discovery.Discovery(
+            discovery.OpenAIAuth("none"), [], [fresh_route("other", "m2", "https://other.example/v1", ts)],
+            errors=1, transient_failures={"alibaba": "HTTP 503"}),
+            "⚠ /models returned HTTP 503: alibaba models not listed\n")),
+    ]
+    results = iter(rounds)
+
+    def fake_discover(_cfg):
+        ts, make = next(results)
+        clock[0] = ts
+        return make(ts)
+
+    monkeypatch.setattr(router, "_quiet_discover", fake_discover)
+    ticks = 0
+
+    async def tick(_):
+        nonlocal ticks
+        ticks += 1
+        if ticks > len(rounds):
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(router.asyncio, "sleep", tick)
+    instance = router.Router(cfg)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(instance.watch_providers())
+
+    assert synced == []
+    assert sum("other models not listed" in line for line in logs) == 1
+    assert set(instance.routes) == {"alibaba/m1", "other/m2"}
+    assert instance.routes["alibaba/m1"].discovered_at == 1500.0
+    # Persisted routes.json was also refreshed at t=1500 so cmd_start at t=1700 retains alibaba/m1.
+    persisted = {r.slug: r for r in discovery.load_routes()}
+    assert persisted["alibaba/m1"].discovered_at == 1500.0
+    d = discovery.Discovery(discovery.OpenAIAuth("none"), [], [], errors=1,
+                            transient_failures={"alibaba": "HTTP 503"})
+    kept = discovery.reconcile_transient_routes(
+        cfg, d, list(persisted.values()), {"alibaba"}, now=1700.0, grace_seconds=600)
+    assert kept == {"alibaba"} and [r.slug for r in d.routes] == ["alibaba/m1"]
