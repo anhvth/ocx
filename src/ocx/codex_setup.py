@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -100,9 +102,15 @@ def write_catalog(catalog: dict[str, Any]) -> Path:
             return path
     except (FileNotFoundError, UnicodeError):
         pass
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(contents)
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(dir=STATE_DIR, prefix="model-catalog-", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(contents)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return path
 
 

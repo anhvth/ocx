@@ -169,7 +169,7 @@ def test_router_records_usage_once_and_preserves_wire_bytes(
         monkeypatch.setattr(router, "read_openai_auth", lambda _: OpenAIAuth(mode="chatgpt" if client == "openai" else "apikey",
                                                                          api_key="test-key", upstream=base))
         cfg = SimpleNamespace(codex_home=tmp_path, providers=[config.ProviderCfg(
-            name="vendor", base_url=base, api_key="test-key", anthropic_url=base)], base_url="http://local/v1")
+            name="vendor", base_url=base, api_key="test-key", anthropic_url=base, models_auto=True)], base_url="http://local/v1")
         monkeypatch.setattr(router, "HEALTH_INTERVAL", 0)
         monkeypatch.setattr(router, "ANTHROPIC_BASE", base)
         app = router.build_app(cfg)
