@@ -87,6 +87,7 @@ class Router:
         for r in self.routes.values():
             ts = r.discovered_at if r.discovered_at is not None else now
             self._last_ok[r.provider] = max(self._last_ok.get(r.provider, ts), ts)
+        self._last_saved: float = now
         self._failed_reasons: dict[str, str] = {}
 
     async def on_startup(self, _app: web.Application) -> None:
@@ -168,6 +169,15 @@ class Router:
             except (OSError, ValueError):
                 previous = {}
             if new == self.routes and catalog == previous:
+                # Refresh in-memory discovered_at on healthy ticks; periodically persist freshness for cmd_start.
+                self.routes = new
+                if live_providers and now - self._last_saved >= ROUTE_GRACE_SECONDS / 2:
+                    from .discovery import save_routes
+                    try:
+                        save_routes(d.routes)
+                        self._last_saved = now
+                    except Exception as e:
+                        _log(f"route freshness sync failed: {e!r}")
                 continue
             old_gpt = {m["slug"] for m in previous.get("models", []) if "/" not in m["slug"]}
             new_gpt = {m["slug"] for m in d.openai_models}
@@ -186,6 +196,7 @@ class Router:
             from .discovery import save_routes
             try:
                 save_routes(d.routes)
+                self._last_saved = now
                 write_catalog(catalog)
             except Exception as e:
                 _log(f"route/catalog publication failed: {e!r}")
@@ -678,8 +689,8 @@ class UpstreamError(Exception):
         self.status, self.message = status, message
 
 
-def build_app(cfg: Config) -> web.Application:
-    router = Router(cfg)
+def build_app(cfg: Config, router: Router | None = None) -> web.Application:
+    router = router or Router(cfg)
     app = web.Application(client_max_size=256 * 1024 * 1024)
     app.on_startup.append(router.on_startup)
     app.on_cleanup.append(router.on_cleanup)
@@ -692,7 +703,8 @@ def build_app(cfg: Config) -> web.Application:
 
 
 def serve(cfg: Config) -> None:
-    app = build_app(cfg)
+    router = Router(cfg)
+    app = build_app(cfg, router)
     _log(f"ocx {__version__} listening on {cfg.listen_host}:{cfg.listen_port}; "
-         f"{len(load_routes())} routed models; codex home {cfg.codex_home}")
+         f"{len(router.routes)} routed models; codex home {cfg.codex_home}")
     web.run_app(app, host=cfg.listen_host, port=cfg.listen_port, print=None, access_log=None)

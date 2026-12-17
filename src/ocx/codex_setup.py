@@ -102,7 +102,8 @@ def write_catalog(catalog: dict[str, Any]) -> Path:
             return path
     except (FileNotFoundError, UnicodeError):
         pass
-    fd, tmp_name = tempfile.mkstemp(dir=STATE_DIR, prefix="model-catalog-", suffix=".tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix="model-catalog-", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w") as f:

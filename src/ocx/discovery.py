@@ -58,7 +58,7 @@ class Route:
     default_effort: str = "medium"
     display_name: str | None = None
     input_modalities: list[str] = field(default_factory=lambda: ["text"])
-    discovered_at: float | None = None
+    discovered_at: float | None = field(default=None, compare=False)
 
 
 @dataclass
